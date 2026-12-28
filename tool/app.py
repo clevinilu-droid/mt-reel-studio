@@ -56,6 +56,7 @@ _MERGE_STATE: dict[str, Any] = {
     "report": None,
 }
 _VAST_CACHE: tuple[float, list[dict[str, Any]]] = (0.0, [])
+_VAST_REFRESHING: bool = False
 _AGY_INFO_CACHE: dict[str, Any] = {
     "checked_at": 0.0,
     "logged_in": False,
@@ -130,16 +131,36 @@ class StartRequest(BaseModel):
 
 
 def _get_vast_instances_cached(max_age: float = 12.0) -> list[dict[str, Any]]:
-    global _VAST_CACHE
+    """Non-blocking stale-while-revalidate để /api/status không bao giờ bị treo khi API Vast.ai lag."""
+    global _VAST_CACHE, _VAST_REFRESHING
     now = time.time()
-    if now - _VAST_CACHE[0] < max_age:
-        return _VAST_CACHE[1]
-    try:
-        insts = vast_guard.list_instances()
-        _VAST_CACHE = (now, insts)
-        return insts
-    except Exception:
-        return _VAST_CACHE[1]
+    ts_old, cached = _VAST_CACHE
+    if ts_old > 0.0 and (now - ts_old) < max_age:
+        return cached
+
+    t_spawned: threading.Thread | None = None
+    with _LOCK:
+        if not _VAST_REFRESHING:
+            _VAST_REFRESHING = True
+
+            def _refresh() -> None:
+                global _VAST_CACHE, _VAST_REFRESHING
+                try:
+                    insts = vast_guard.list_instances()
+                    _VAST_CACHE = (time.time(), insts)
+                except Exception:
+                    # Backoff 5s trước khi thử lại, vẫn giữ dữ liệu cache cũ
+                    _VAST_CACHE = (time.time() - max_age + 5.0, _VAST_CACHE[1])
+                finally:
+                    with _LOCK:
+                        _VAST_REFRESHING = False
+
+            t_spawned = threading.Thread(target=_refresh, daemon=True)
+            t_spawned.start()
+
+    if ts_old == 0.0 and t_spawned is not None:
+        t_spawned.join(timeout=2.5)
+    return _VAST_CACHE[1]
 
 
 def _destroy_all_vast() -> list[int]:

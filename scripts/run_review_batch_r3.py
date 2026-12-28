@@ -52,6 +52,8 @@ def main() -> int:
     ap.add_argument("--crop-y", type=int, default=0)
     ap.add_argument("--crop-top-h", type=int, default=1920)
     ap.add_argument("--workers", type=int, default=0)
+    ap.add_argument("--render-backend", choices=["auto", "cuda_zerocopy", "ffmpeg"], default="auto")
+    ap.add_argument("--docker-image", default="")
     ap.add_argument("--max-dph", type=float, default=0.20)
     ap.add_argument("--vi-voice", default="Ngọc Huyền")
     ap.add_argument("--bgm-mode", default="auto")
@@ -113,8 +115,11 @@ def main() -> int:
                 "--crop-y", str(int(args.crop_y)),
                 "--crop-top-h", str(int(args.crop_top_h)),
                 "--workers", str(int(args.workers)),
+                "--render-backend", args.render_backend,
                 "--max-dph", str(float(args.max_dph)),
             ]
+            if args.docker_image.strip():
+                cmd += ["--docker-image", args.docker_image.strip()]
             bgm_plan = rdir / "bgm_plan.json"
             if bgm_plan.is_file():
                 cmd += ["--bgm-plan-json", str(bgm_plan)]
