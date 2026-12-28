@@ -1363,8 +1363,14 @@ def build_review_audio(
     for idx_sr, sr_item in enumerate(span_report, 1):
         print(f"   [BGM-SPAN {idx_sr}/{len(span_report)}] {sr_item['start_s']:6.1f}s -> {sr_item['end_s']:6.1f}s ({sr_item['dur_s']:5.1f}s) | {sr_item['mood']:9s} | {sr_item['file']}", flush=True)
 
-    win = np.ones(int(0.45 * TARGET_SR), dtype=np.float32) / int(0.45 * TARGET_SR)
-    active_smooth = np.convolve(voice_active, win, mode="same")
+    w_len = max(1, int(0.45 * TARGET_SR))
+    pad_l = w_len // 2
+    pad_r = w_len - 1 - pad_l
+    padded_act = np.pad(voice_active, (pad_l, pad_r), mode="constant")
+    cs_act = np.empty(len(padded_act) + 1, dtype=np.float64)
+    cs_act[0] = 0.0
+    np.cumsum(padded_act, dtype=np.float64, out=cs_act[1:])
+    active_smooth = ((cs_act[w_len:] - cs_act[:-w_len]) / float(w_len)).astype(np.float32)
     bgm_gain = 1.0 - 0.40 * np.clip(active_smooth, 0.0, 1.0)
     mix = bgm_loop * bgm_gain[:, None]
     mix[:, 0] += voice_track
