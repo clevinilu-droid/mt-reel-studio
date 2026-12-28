@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -216,19 +217,7 @@ def _create_instance(offer_id: int, cuda_max_good: float = 13.2, disk_gb: int = 
     return inst_id
 
 
-def _run_on_instance(
-    endpoints: list[tuple[str, int]],
-    args: argparse.Namespace,
-    keep_gpu: bool = False,
-) -> None:
-    rc_conf = _find_rclone_conf()
-    if not keep_gpu:
-        _ssh_pipe_secret(endpoints, rc_conf.read_text(encoding="utf-8"), "/root/.config/rclone/rclone.conf")
-    else:
-        chk_rc = _ssh_run(endpoints, "test -s /root/.config/rclone/rclone.conf && echo OK || echo MISS", timeout=15, tries=2)
-        if "OK" not in chk_rc:
-            _ssh_pipe_secret(endpoints, rc_conf.read_text(encoding="utf-8"), "/root/.config/rclone/rclone.conf")
-
+def _setup_sys_and_py(endpoints: list[tuple[str, int]], reuse_audio_mode: bool) -> None:
     sys_cmd = (
         "rm -rf /workspace/run/out && mkdir -p /workspace/scripts /workspace/branding/bgm /workspace/run/out && "
         "if ! command -v ffmpeg >/dev/null || ! command -v rclone >/dev/null || ! command -v espeak-ng >/dev/null || ! command -v pip3 >/dev/null; then "
@@ -240,7 +229,7 @@ def _run_on_instance(
     print("[SETUP-SYS] Checking ffmpeg + h264_nvenc + rclone ...", flush=True)
     _ssh_run(endpoints, sys_cmd, timeout=420, tries=3)
 
-    if args.reuse_drive_audio:
+    if reuse_audio_mode:
         py_cmd = (
             "if python3 -c 'import torch, PIL, PyNvVideoCodec; "
             "v_nvc = tuple(int(x) for x in getattr(PyNvVideoCodec, \"__version__\", \"0.0\").split(\".\")[:2]); "
@@ -277,6 +266,91 @@ def _run_on_instance(
             "fi && " + VIENEU_FAST_SYNC_SH
         )
     print("[SETUP-PY]", _ssh_run(endpoints, py_cmd, timeout=480, tries=3).strip(), flush=True)
+
+
+def _prewarm_vast_gpu(
+    args: argparse.Namespace,
+    expect_reuse_audio: bool,
+    cancel_evt: threading.Event,
+) -> tuple[int, list[tuple[str, int]], int, str]:
+    """Thuê trước GPU Vast.ai + cài gói + tải sẵn source_norm.mp4 song song lúc local chạy Gemini TTS."""
+    offers = _find_offers_3tier(args.max_dph)
+    if not offers:
+        return 0, [], 0, ""
+    rc_conf = _find_rclone_conf()
+    ckey = cache_key_from_drive_path(args.drive_source)
+    cache_mp4 = f"/workspace/cache_norm/{ckey}/source_norm.mp4"
+
+    for idx, off in enumerate(offers, 1):
+        if cancel_evt.is_set():
+            return 0, [], 0, ""
+        oid = int(off["id"])
+        gname = str(off.get("gpu_name") or "Unknown GPU")
+        cmax = float(off.get("cuda_max_good") or 13.2)
+        print(f"[PREWARM-GPU {idx}/{len(offers)}] #{oid} {gname} (CUDA {cmax}, ${float(off.get('dph_total') or off.get('dph_base') or 0):.3f}/h)", flush=True)
+        inst_id = 0
+        endpoints: list[tuple[str, int]] = []
+        ok = False
+        try:
+            chosen_img = resolve_vast_docker_image(args.docker_image, cuda_max_good=cmax)
+            boot_wait_s = 260 if chosen_img.startswith("nvidia/cuda:") else 480
+            inst_id = _create_instance(oid, cuda_max_good=cmax, disk_gb=60, docker_image=args.docker_image)
+            if cancel_evt.is_set():
+                return 0, [], 0, ""
+            endpoints = _wait_ssh_ready(inst_id, max_wait_s=boot_wait_s)
+            if cancel_evt.is_set():
+                return 0, [], 0, ""
+            _ssh_pipe_secret(endpoints, rc_conf.read_text(encoding="utf-8"), "/root/.config/rclone/rclone.conf")
+            _setup_sys_and_py(endpoints, reuse_audio_mode=expect_reuse_audio)
+            if cancel_evt.is_set():
+                return 0, [], 0, ""
+            pre_dl_cmd = (
+                f"mkdir -p /workspace/run '{Path(cache_mp4).parent.as_posix()}' && "
+                f"rclone copyto '{args.drive_source}' /workspace/run/source_norm.mp4.part "
+                f"--transfers 8 --drive-chunk-size 128M --buffer-size 64M --retries 5 && "
+                f"test $(stat -c%s /workspace/run/source_norm.mp4.part) -gt 52428800 && "
+                f"mv -f /workspace/run/source_norm.mp4.part /workspace/run/source_norm.mp4 && "
+                f"printf '%s\\n' '{args.drive_source}' > /workspace/run/source_norm.src && "
+                f"(ln -f /workspace/run/source_norm.mp4 '{cache_mp4}' 2>/dev/null || true) && "
+                f"echo PREWARM_READY:$(stat -c%s /workspace/run/source_norm.mp4)"
+            )
+            print("[PREWARM-DL] Staging source_norm.mp4 on GPU NVMe while Gemini TTS runs locally...", flush=True)
+            out_dl = _ssh_run(endpoints, pre_dl_cmd, timeout=600, tries=2).strip()
+            print(f"[PREWARM-OK] GPU #{inst_id} ({gname}) ready! {out_dl.splitlines()[-1] if out_dl else ''}", flush=True)
+            ok = True
+            return inst_id, endpoints, oid, gname
+        except Exception as exc:
+            print(f"[PREWARM-WARN #{oid}] {exc}", flush=True)
+            err_txt = str(exc)
+            if is_bad_nvenc_error(err_txt):
+                blacklist_offer(oid, gname, f"Fail NVENC (prewarm `{inst_id}`): {err_txt[:180]}")
+            elif not endpoints and is_ssh_boot_error(exc):
+                blacklist_offer(oid, gname, f"SSH boot timeout/error (prewarm `{inst_id}`): {err_txt[:180]}")
+        finally:
+            if not ok and inst_id:
+                if endpoints:
+                    try:
+                        _ssh_run(endpoints, "rm -f /root/.config/rclone/rclone.conf", timeout=15, tries=1)
+                    except Exception:
+                        pass
+                destroy_instance(inst_id)
+    return 0, [], 0, ""
+
+
+def _run_on_instance(
+    endpoints: list[tuple[str, int]],
+    args: argparse.Namespace,
+    keep_gpu: bool = False,
+) -> None:
+    rc_conf = _find_rclone_conf()
+    if not keep_gpu:
+        _ssh_pipe_secret(endpoints, rc_conf.read_text(encoding="utf-8"), "/root/.config/rclone/rclone.conf")
+    else:
+        chk_rc = _ssh_run(endpoints, "test -s /root/.config/rclone/rclone.conf && echo OK || echo MISS", timeout=15, tries=2)
+        if "OK" not in chk_rc:
+            _ssh_pipe_secret(endpoints, rc_conf.read_text(encoding="utf-8"), "/root/.config/rclone/rclone.conf")
+
+    _setup_sys_and_py(endpoints, reuse_audio_mode=bool(args.reuse_drive_audio))
 
     # Kiểm tra NVMe cache trên GPU; nếu chưa có thì để render_review_video.py tải nền song song lúc chạy VieNeu-TTS
     ckey = cache_key_from_drive_path(args.drive_source)
@@ -414,6 +488,7 @@ def main() -> int:
     ap.add_argument("--gemini-model", default="gemini-3.8-flash-tts")
     ap.add_argument("--gemini-batch-segs", type=int, default=15)
     ap.add_argument("--tts-fallback", choices=["vieneu", "error"], default="vieneu", help="vieneu (tu chuyen tron phan sang VieNeu Ngoc Huyen tren GPU khi het RPD Gemini) | error")
+    ap.add_argument("--no-prewarm-gpu", action="store_true", help="Tat thue & tai san source_norm.mp4 tren GPU Vast song song luc chay Gemini TTS local")
     ap.add_argument("--force-tts", action="store_true", help="Tong hop lai audio Gemini TTS ngay ca khi local da co .vi.m4a")
     ap.add_argument("--force", action="store_true", help="Render lai ngay ca khi local da co file .mp4")
     args = ap.parse_args()
@@ -442,60 +517,6 @@ def main() -> int:
         raise RuntimeError(f"PRE-FLIGHT CHECK FAILED (0d GPU saved!): {((pf.stdout or '') + (pf.stderr or '')).strip()[-1000:]}")
     print("[PRE-FLIGHT-OK] Kich ban pass toan bo cong kiem dinh & doi chieu SRT (0d GPU).", flush=True)
 
-    # Neu dung Gemini TTS va chua bat --reuse-drive-audio -> tong hop local 0d GPU (bao mat tuyet doi API key) roi day Drive
-    eff_tts_engine = "vieneu" if (args.clone_ref_wav is not None and args.clone_ref_wav.is_file() and args.tts_engine == "gemini") else args.tts_engine
-    if (not args.reuse_drive_audio) and eff_tts_engine == "gemini":
-        stem = Path(args.name).stem
-        local_m4a = args.local_out / f"{stem}.vi.m4a"
-        local_srt = args.local_out / f"{stem}.vi.srt"
-        need_upload_audio = True
-        if args.force_tts or not (local_m4a.is_file() and local_m4a.stat().st_size > 100_000 and local_srt.is_file() and local_srt.stat().st_size > 500):
-            tts_cmd = [
-                sys.executable, "-u", str(ROOT / "scripts" / "render_review_video.py"),
-                "--script-json", str(args.script_json),
-                "--out-dir", str(args.local_out),
-                "--name", args.name,
-                "--bgm-dir", str(args.bgm_dir),
-                "--bgm-mode", args.bgm_mode,
-                "--tts-engine", "gemini",
-                "--gemini-voice", args.gemini_voice,
-                "--gemini-model", args.gemini_model,
-                "--gemini-batch-segs", str(int(args.gemini_batch_segs)),
-                "--tts-only",
-            ]
-            if args.bgm and args.bgm.is_file():
-                tts_cmd += ["--bgm", str(args.bgm)]
-            if args.bgm_plan_json and args.bgm_plan_json.is_file():
-                tts_cmd += ["--bgm-plan-json", str(args.bgm_plan_json)]
-            print("[LOCAL-GEMINI-TTS] Synthesizing emotional voice locally (0d GPU, API keys stay on Windows)...", flush=True)
-            res_tts = subprocess.run(tts_cmd, check=False, cwd=str(ROOT), creationflags=_NO_WIN)
-            if res_tts.returncode == 42 and args.tts_fallback == "vieneu":
-                print("[TTS-FALLBACK] Gemini API het quota RPD -> chuyen tron 100% phan nay sang VieNeu-TTS (Ngoc Huyen) tren GPU Vast (dong nhat 1 giong, 0s dung day chuyen)!", flush=True)
-                need_upload_audio = False
-            elif res_tts.returncode != 0:
-                raise RuntimeError(f"Local Gemini TTS failed (rc={res_tts.returncode})")
-        else:
-            print(f"[LOCAL-GEMINI-TTS] Reusing existing local audio: {local_m4a.name}", flush=True)
-        if need_upload_audio:
-            print(f"[LOCAL->DRIVE-AUDIO] Uploading {stem}.vi.m4a / .vi.srt / .voice.m4a to {args.drive_out} ...", flush=True)
-            subprocess.run(
-                [
-                    "rclone", "copy", str(args.local_out), args.drive_out,
-                    "--include", f"{stem}.vi.m4a", "--include", f"{stem}.vi.srt", "--include", f"{stem}.voice.m4a",
-                    "--include", "tts_only_report.json",
-                    "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "5",
-                ],
-                check=True,
-                creationflags=_NO_WIN,
-            )
-            args.reuse_drive_audio = True
-            tts_rep_p = args.local_out / "tts_only_report.json"
-            if tts_rep_p.is_file():
-                try:
-                    args.vi_voice = str(json.loads(tts_rep_p.read_text(encoding="utf-8")).get("voice") or args.vi_voice)
-                except Exception:
-                    pass
-
     lock_f = args.local_out / ".r3_render.lock"
     if lock_f.is_file():
         try:
@@ -514,7 +535,110 @@ def main() -> int:
                 return 0
 
     lock_f.write_text(str(os.getpid()), encoding="utf-8")
+    pw_box: dict[str, Any] = {"inst_id": 0, "endpoints": [], "oid": 0, "gname": ""}
+    pw_cancel = threading.Event()
+    pw_thread: threading.Thread | None = None
     try:
+        # Neu dung Gemini TTS va chua bat --reuse-drive-audio -> tong hop local 0d GPU SONG SONG pre-warm Vast GPU & tai source_norm.mp4
+        eff_tts_engine = "vieneu" if (args.clone_ref_wav is not None and args.clone_ref_wav.is_file() and args.tts_engine == "gemini") else args.tts_engine
+        if (not args.reuse_drive_audio) and eff_tts_engine == "gemini":
+            stem = Path(args.name).stem
+            local_m4a = args.local_out / f"{stem}.vi.m4a"
+            local_srt = args.local_out / f"{stem}.vi.srt"
+            need_synth = args.force_tts or not (local_m4a.is_file() and local_m4a.stat().st_size > 100_000 and local_srt.is_file() and local_srt.stat().st_size > 500)
+            need_upload_audio = True
+            if need_synth:
+                if (not args.no_prewarm_gpu) and (not args.reuse_instance):
+                    def _pw_worker() -> None:
+                        iid, eps, oid, gn = _prewarm_vast_gpu(args, expect_reuse_audio=True, cancel_evt=pw_cancel)
+                        pw_box["inst_id"] = iid
+                        pw_box["endpoints"] = eps
+                        pw_box["oid"] = oid
+                        pw_box["gname"] = gn
+                    print("[PREWARM-GPU] Launching Vast GPU boot + source_norm.mp4 pre-stage in parallel with local Gemini TTS...", flush=True)
+                    pw_thread = threading.Thread(target=_pw_worker, daemon=True)
+                    pw_thread.start()
+                tts_cmd = [
+                    sys.executable, "-u", str(ROOT / "scripts" / "render_review_video.py"),
+                    "--script-json", str(args.script_json),
+                    "--out-dir", str(args.local_out),
+                    "--name", args.name,
+                    "--bgm-dir", str(args.bgm_dir),
+                    "--bgm-mode", args.bgm_mode,
+                    "--tts-engine", "gemini",
+                    "--gemini-voice", args.gemini_voice,
+                    "--gemini-model", args.gemini_model,
+                    "--gemini-batch-segs", str(int(args.gemini_batch_segs)),
+                    "--tts-only",
+                ]
+                if args.bgm and args.bgm.is_file():
+                    tts_cmd += ["--bgm", str(args.bgm)]
+                if args.bgm_plan_json and args.bgm_plan_json.is_file():
+                    tts_cmd += ["--bgm-plan-json", str(args.bgm_plan_json)]
+                print("[LOCAL-GEMINI-TTS] Synthesizing emotional voice locally (API keys stay on Windows)...", flush=True)
+                res_tts = subprocess.run(tts_cmd, check=False, cwd=str(ROOT), creationflags=_NO_WIN)
+                if res_tts.returncode == 42 and args.tts_fallback == "vieneu":
+                    print("[TTS-FALLBACK] Gemini API het quota RPD -> chuyen tron 100% phan nay sang VieNeu-TTS (Ngoc Huyen) tren GPU Vast (dong nhat 1 giong, 0s dung day chuyen)!", flush=True)
+                    need_upload_audio = False
+                elif res_tts.returncode != 0:
+                    pw_cancel.set()
+                    if pw_thread is not None:
+                        pw_thread.join(timeout=180)
+                    if pw_box["inst_id"]:
+                        destroy_instance(int(pw_box["inst_id"]))
+                        pw_box["inst_id"] = 0
+                    raise RuntimeError(f"Local Gemini TTS failed (rc={res_tts.returncode})")
+            else:
+                print(f"[LOCAL-GEMINI-TTS] Reusing existing local audio: {local_m4a.name}", flush=True)
+            if need_upload_audio:
+                print(f"[LOCAL->DRIVE-AUDIO] Uploading {stem}.vi.m4a / .vi.srt / .voice.m4a to {args.drive_out} ...", flush=True)
+                subprocess.run(
+                    [
+                        "rclone", "copy", str(args.local_out), args.drive_out,
+                        "--include", f"{stem}.vi.m4a", "--include", f"{stem}.vi.srt", "--include", f"{stem}.voice.m4a",
+                        "--include", "tts_only_report.json",
+                        "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "5",
+                    ],
+                    check=True,
+                    creationflags=_NO_WIN,
+                )
+                args.reuse_drive_audio = True
+                tts_rep_p = args.local_out / "tts_only_report.json"
+                if tts_rep_p.is_file():
+                    try:
+                        args.vi_voice = str(json.loads(tts_rep_p.read_text(encoding="utf-8")).get("voice") or args.vi_voice)
+                    except Exception:
+                        pass
+
+        if pw_thread is not None:
+            if pw_thread.is_alive():
+                print("[PREWARM-GPU] Waiting for pre-warmed GPU + source_norm.mp4 to finish staging...", flush=True)
+            pw_thread.join()
+            pw_thread = None
+
+        if pw_box["inst_id"] and pw_box["endpoints"]:
+            inst_id = int(pw_box["inst_id"])
+            endpoints = list(pw_box["endpoints"])
+            pw_box["inst_id"] = 0
+            drive_pushed = False
+            try:
+                _run_on_instance(endpoints, args, keep_gpu=args.keep_gpu)
+                drive_pushed = True
+            finally:
+                if not (args.keep_gpu and drive_pushed):
+                    try:
+                        _ssh_run(endpoints, "rm -f /root/.config/rclone/rclone.conf", timeout=15, tries=1)
+                    except Exception:
+                        pass
+                    destroy_instance(inst_id)
+            if drive_pushed:
+                if args.keep_gpu:
+                    alt_str = f" alt_host={endpoints[1][0]} alt_port={endpoints[1][1]}" if len(endpoints) > 1 else ""
+                    print(f"[KEEP-GPU-ENDPOINT] instance={inst_id} host={endpoints[0][0]} port={endpoints[0][1]}{alt_str}", flush=True)
+                _finalize_local_sync(args)
+                print(f"[SUCCESS] Pre-warmed instance #{inst_id} hoan tat!", flush=True)
+                return 0
+
         if args.reuse_instance and args.host and args.port:
             inst_id = int(args.reuse_instance)
             endpoints = [(args.host, int(args.port))]
@@ -592,6 +716,14 @@ def main() -> int:
 
         raise RuntimeError(f"Tất cả {len(offers)} offer đều thất bại: {last_exc}")
     finally:
+        pw_cancel.set()
+        if pw_thread is not None and pw_thread.is_alive():
+            pw_thread.join(timeout=60)
+        if pw_box.get("inst_id"):
+            try:
+                destroy_instance(int(pw_box["inst_id"]))
+            except Exception:
+                pass
         try:
             if lock_f.is_file() and lock_f.read_text(encoding="utf-8", errors="ignore").strip() == str(os.getpid()):
                 lock_f.unlink()
