@@ -16,6 +16,8 @@ import subprocess
 import time
 from pathlib import Path
 
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def probe_summary(video: Path) -> dict:
     cmd = [
@@ -23,7 +25,7 @@ def probe_summary(video: Path) -> dict:
         "-show_entries", "format=duration,size,bit_rate:stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate,sample_rate,channels",
         "-of", "json", str(video),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True, creationflags=_NO_WIN)
     return json.loads(res.stdout)
 
 
@@ -33,7 +35,7 @@ def detect_best_encoder(preferred: str = "auto") -> tuple[str, list[str]]:
 
     # 1. Check NVIDIA NVENC
     try:
-        r = subprocess.run(["nvidia-smi"], capture_output=True, timeout=4)
+        r = subprocess.run(["nvidia-smi"], capture_output=True, timeout=4, creationflags=_NO_WIN)
         if r.returncode == 0 and _test_encoder("h264_nvenc", ["-cq", "23", "-preset", "p4"]):
             return "h264_nvenc", _encoder_flags("h264_nvenc")
     except Exception:
@@ -66,7 +68,7 @@ def _test_encoder(enc: str, extra: list[str]) -> bool:
         "-vf", "format=nv12",
         "-c:v", enc, *extra, "-f", "null", "-",
     ]
-    res = subprocess.run(cmd, capture_output=True, timeout=10)
+    res = subprocess.run(cmd, capture_output=True, timeout=10, creationflags=_NO_WIN)
     return res.returncode == 0
 
 
@@ -80,7 +82,7 @@ def _is_dual_nvenc_gpu() -> bool:
     try:
         out = subprocess.check_output(
             ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
-            text=True, timeout=4, stderr=subprocess.DEVNULL,
+            text=True, timeout=4, stderr=subprocess.DEVNULL, creationflags=_NO_WIN,
         ).upper()
         if "LAPTOP" in out:
             return False
@@ -93,7 +95,7 @@ def _has_scale_cuda() -> bool:
     try:
         out = subprocess.check_output(
             ["ffmpeg", "-hide_banner", "-filters"],
-            text=True, timeout=6, stderr=subprocess.DEVNULL,
+            text=True, timeout=6, stderr=subprocess.DEVNULL, creationflags=_NO_WIN,
         )
         return " scale_cuda " in out
     except Exception:
@@ -109,8 +111,9 @@ def _normalize_single(
     lock_av_len: bool = False,
     use_cuda_decode: bool = False,
     zero_copy_vf: str = "",
+    faststart: bool = False,
 ):
-    """Chuẩn hóa 1 file video; ưu tiên Zero-Copy scale_cuda trên GPU, tự fallback CPU filter nếu lỗi."""
+    """Chuẩn hóa 1 file video nội bộ; ưu tiên Zero-Copy scale_cuda, mặc định bỏ +faststart để giảm ghi SSD."""
     af = "aresample=async=1:first_pts=0,apad" if lock_av_len else "aresample=async=1:first_pts=0"
 
     def _build_cmd(use_zc: bool) -> list[str]:
@@ -131,15 +134,17 @@ def _normalize_single(
         ])
         if lock_av_len:
             cmd.append("-shortest")
-        cmd.extend(["-movflags", "+faststart", str(dst)])
+        if faststart:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(dst))
         return cmd
 
     if use_cuda_decode and zero_copy_vf:
-        res = subprocess.run(_build_cmd(True))
+        res = subprocess.run(_build_cmd(True), creationflags=_NO_WIN)
         if res.returncode == 0:
             return
         print(f"[1.2-WARN] Zero-Copy fallback sang CPU filter cho {src.name}", flush=True)
-    subprocess.run(_build_cmd(False), check=True)
+    subprocess.run(_build_cmd(False), check=True, creationflags=_NO_WIN)
 
 
 def _check_av_sync(probe: dict, max_diff_s: float = 0.20) -> tuple[float, float, float]:
@@ -206,7 +211,7 @@ def main():
             f"crop={args.width}:{args.height},setsar=1,fps={args.fps}"
         )
 
-    fps_flag = "-fps_mode" if b"fps_mode" in subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True).stdout else "-vsync"
+    fps_flag = "-fps_mode" if b"fps_mode" in subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True, creationflags=_NO_WIN).stdout else "-vsync"
 
     t0 = time.time()
     use_cuda_decode = enc_name in ("h264_nvenc", "hevc_nvenc")
@@ -264,8 +269,8 @@ def main():
             subprocess.run([
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
                 "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-                "-c", "copy", "-movflags", "+faststart", str(tmp_mp4),
-            ], check=True)
+                "-c", "copy", str(tmp_mp4),
+            ], check=True, creationflags=_NO_WIN)
         finally:
             shutil.rmtree(ep_tmp_dir, ignore_errors=True)
     else:

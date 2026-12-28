@@ -23,84 +23,37 @@ import tempfile
 import time
 from pathlib import Path
 
-from vast_guard import destroy_instance, list_instances
+from vast_guard import blacklist_offer, destroy_instance, list_instances
+from vast_ssh import (
+    NO_WIN as _NO_WIN,
+    find_rclone_conf as _find_rclone_conf,
+    is_bad_nvenc_error,
+    launch_remote as _shared_launch_remote,
+    mk_scp,
+    mk_ssh as _shared_mk_ssh,
+    ssh_pipe_secret as _ssh_pipe_secret,
+    ssh_run as _shared_ssh_run,
+    wait_remote as _shared_wait_remote,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 CHUNK_BYTES = 128 * 1024 * 1024  # 128 MB fallback scp
 
 
 def mk_ssh(ep: tuple[str, int]) -> list[str]:
-    return [
-        "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-        "-p", str(ep[1]), f"root@{ep[0]}",
-    ]
-
-
-def mk_scp(ep: tuple[str, int]) -> list[str]:
-    return [
-        "scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-        "-P", str(ep[1]),
-    ]
+    return _shared_mk_ssh(ep, alive_interval=15, alive_count_max=4)
 
 
 def ssh_run(endpoints: list[tuple[str, int]], remote_cmd: str, timeout: int = 90, tries: int = 8) -> str:
-    for a in range(tries):
-        ep = endpoints[a % len(endpoints)]
-        try:
-            r = subprocess.run([*mk_ssh(ep), remote_cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
-            if r.returncode == 0:
-                return r.stdout
-            err = (r.stderr or r.stdout or "").strip()[:200]
-        except subprocess.TimeoutExpired:
-            err = f"TimeoutExpired({timeout}s)"
-        print(f"[SSH] retry {a+1}/{tries} via {ep}: {err}", flush=True)
-        time.sleep(min(10, 2 * (a + 1)))
-    raise RuntimeError(f"SSH failed after {tries} tries: {remote_cmd[:120]}")
+    return _shared_ssh_run(endpoints, remote_cmd, timeout=timeout, tries=tries, verbose=True)
 
 
-def _ssh_pipe_secret(endpoints: list[tuple[str, int]], secret_text: str, remote_path: str) -> None:
-    """Truyền bí mật / script qua stdin dạng UTF-8 LF thuần (tránh Windows chèn CRLF), KHÔNG ghi vào argv hay log."""
-    parent = str(Path(remote_path).parent).replace("\\", "/")
-    payload = secret_text.replace("\r\n", "\n").replace("\r", "\n").encode("utf-8")
-    last_err = ""
-    for a in range(6):
-        ep = endpoints[a % len(endpoints)]
-        try:
-            r = subprocess.run(
-                [*mk_ssh(ep), f"mkdir -p {parent} && cat > {remote_path} && chmod 600 {remote_path}"],
-                input=payload,
-                capture_output=True,
-                timeout=30,
-            )
-            if r.returncode == 0:
-                return
-            err_txt = (r.stderr or r.stdout or b"").decode("utf-8", errors="replace").strip()[:150]
-            last_err = f"rc={r.returncode} {err_txt}"
-        except subprocess.TimeoutExpired:
-            last_err = "TimeoutExpired(30s)"
-        time.sleep(min(6, a + 1))
-    raise RuntimeError(f"Failed writing {remote_path}: {last_err}")
+def launch_remote(endpoints: list[tuple[str, int]], job_name: str, remote_cmd: str) -> None:
+    _shared_launch_remote(endpoints, job_name, remote_cmd)
 
 
-def _find_rclone_conf() -> Path | None:
-    if not shutil.which("rclone"):
-        return None
-    try:
-        out = subprocess.check_output(["rclone", "config", "file"], text=True, timeout=10)
-        for ln in out.splitlines():
-            p = Path(ln.strip())
-            if p.is_file() and p.name.endswith(".conf"):
-                return p
-    except Exception:
-        pass
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        cand = Path(appdata) / "rclone" / "rclone.conf"
-        if cand.is_file():
-            return cand
-    return None
+def wait_remote(endpoints: list[tuple[str, int]], job_name: str, poll_sec: int = 20) -> None:
+    _shared_wait_remote(endpoints, job_name, poll_sec=poll_sec)
 
 
 def _read_hf_token() -> str:
@@ -125,7 +78,7 @@ def push_scp(endpoints: list[tuple[str, int]], local_p: Path, remote_p: str) -> 
         for a in range(8):
             ep = endpoints[a % len(endpoints)]
             try:
-                r = subprocess.run([*mk_scp(ep), str(local_p), f"root@{ep[0]}:{remote_p}"], timeout=240)
+                r = subprocess.run([*mk_scp(ep), str(local_p), f"root@{ep[0]}:{remote_p}"], timeout=240, creationflags=_NO_WIN)
                 if r.returncode == 0:
                     print(f"[PUSH-OK] {local_p.name} ({sz/1e6:.1f} MB)", flush=True)
                     return
@@ -153,7 +106,7 @@ def push_scp(endpoints: list[tuple[str, int]], local_p: Path, remote_p: str) -> 
                 for a in range(8):
                     ep = endpoints[a % len(endpoints)]
                     try:
-                        r = subprocess.run([*mk_scp(ep), str(lp), f"root@{ep[0]}:{rdir}/{pname}"], timeout=240)
+                        r = subprocess.run([*mk_scp(ep), str(lp), f"root@{ep[0]}:{rdir}/{pname}"], timeout=240, creationflags=_NO_WIN)
                         if r.returncode == 0:
                             break
                     except subprocess.TimeoutExpired:
@@ -175,7 +128,7 @@ def pull_scp(endpoints: list[tuple[str, int]], remote_p: str, local_p: Path) -> 
         for a in range(8):
             ep = endpoints[a % len(endpoints)]
             try:
-                r = subprocess.run([*mk_scp(ep), f"root@{ep[0]}:{remote_p}", str(tmp_local)], timeout=240)
+                r = subprocess.run([*mk_scp(ep), f"root@{ep[0]}:{remote_p}", str(tmp_local)], timeout=240, creationflags=_NO_WIN)
                 if r.returncode == 0 and tmp_local.exists() and tmp_local.stat().st_size == rsz:
                     tmp_local.replace(local_p)
                     print(f"[PULL-OK] {local_p.name} ({rsz/1e6:.1f} MB)", flush=True)
@@ -199,7 +152,7 @@ def pull_scp(endpoints: list[tuple[str, int]], remote_p: str, local_p: Path) -> 
             for a in range(8):
                 ep = endpoints[a % len(endpoints)]
                 try:
-                    r = subprocess.run([*mk_scp(ep), f"root@{ep[0]}:{rdir}/{pname}", str(lp)], timeout=240)
+                    r = subprocess.run([*mk_scp(ep), f"root@{ep[0]}:{rdir}/{pname}", str(lp)], timeout=240, creationflags=_NO_WIN)
                     if r.returncode == 0 and lp.exists() and lp.stat().st_size == er:
                         break
                 except subprocess.TimeoutExpired:
@@ -237,7 +190,7 @@ def push_smart(
     subprocess.run([
         "rclone", "copyto", str(local_p), gd_path,
         "--transfers", "4", "--drive-chunk-size", "32M", "--retries", "5", "-P",
-    ], check=True)
+    ], check=True, creationflags=_NO_WIN)
     r_parent = str(Path(remote_p).parent).replace("\\", "/")
     ssh_run(
         endpoints,
@@ -270,39 +223,9 @@ def pull_smart(
     subprocess.run([
         "rclone", "copyto", gd_path, str(tmp_local),
         "--transfers", "8", "--drive-chunk-size", "128M", "--retries", "5", "-P",
-    ], check=True)
+    ], check=True, creationflags=_NO_WIN)
     tmp_local.replace(local_p)
     print(f"[BRIDGE-DOWN-OK] {local_p.name} ({local_p.stat().st_size/1e6:.1f} MB)", flush=True)
-
-
-def launch_remote(endpoints: list[tuple[str, int]], job_name: str, remote_cmd: str) -> None:
-    log_f = f"/workspace/{job_name}.log"
-    done_f = f"/workspace/{job_name}.exit"
-    sh_f = f"/workspace/{job_name}.sh"
-    script_body = f"#!/usr/bin/env bash\n{remote_cmd}\n"
-    _ssh_pipe_secret(endpoints, script_body, sh_f)
-    cmd = f"rm -f {done_f} {log_f} && chmod +x {sh_f} && setsid -f bash -c 'bash {sh_f} > {log_f} 2>&1; echo $? > {done_f}' </dev/null >/dev/null 2>&1"
-    ssh_run(endpoints, cmd, timeout=30)
-    print(f"[GPU-START] {job_name}", flush=True)
-
-
-def wait_remote(endpoints: list[tuple[str, int]], job_name: str, poll_sec: int = 20) -> None:
-    log_f = f"/workspace/{job_name}.log"
-    done_f = f"/workspace/{job_name}.exit"
-    while True:
-        time.sleep(poll_sec)
-        out = ssh_run(endpoints, f"if [ -f {done_f} ]; then echo EXIT=$(cat {done_f}); fi; tail -n 3 {log_f} 2>/dev/null || true", timeout=35, tries=12)
-        lines = [x for x in out.splitlines() if x.strip()]
-        if lines:
-            print(f"[GPU:{job_name}] {lines[-1]}", flush=True)
-        for line in lines:
-            if line.startswith("EXIT="):
-                rc = int(line.split("=", 1)[1].strip())
-                if rc != 0:
-                    tail = ssh_run(endpoints, f"tail -n 40 {log_f}", timeout=30)
-                    raise RuntimeError(f"Remote job {job_name} failed rc={rc}:\n{tail}")
-                print(f"[GPU-DONE] {job_name} rc=0", flush=True)
-                return
 
 
 def _derive_slug(series_dir: Path, explicit_slug: str) -> str:
@@ -575,6 +498,7 @@ def run_prep_mode(
                     subprocess.run(
                         ["rclone", "copy", str(ROOT / "Download" / series_dir.name / part), f"{bridge_root}/{series_dir.name}/{pl}/raw_dir", "--include", "*.mp4", "--transfers", "12", "--drive-chunk-size", "128M"],
                         check=True,
+                        creationflags=_NO_WIN,
                     )
                     ssh_run(
                         endpoints,
@@ -812,10 +736,10 @@ def run_step5_mode(
             # Đồng bộ thêm bản dịch Bước 4 & YouTube SEO từ local lên Drive nếu có
             step4_local = p_dir / "03_buoc4_ban_dich_da_ngon_ngu"
             if step4_local.is_dir():
-                subprocess.run(["rclone", "copy", str(step4_local), f"{gd_part}/03_buoc4_ban_dich_da_ngon_ngu", "--transfers", "8"], check=False)
+                subprocess.run(["rclone", "copy", str(step4_local), f"{gd_part}/03_buoc4_ban_dich_da_ngon_ngu", "--transfers", "8"], check=False, creationflags=_NO_WIN)
             seo_local = out_local / "youtube_seo"
             if seo_local.is_dir():
-                subprocess.run(["rclone", "copy", str(seo_local), f"{gd_out}/youtube_seo", "--transfers", "8"], check=False)
+                subprocess.run(["rclone", "copy", str(seo_local), f"{gd_out}/youtube_seo", "--transfers", "8"], check=False, creationflags=_NO_WIN)
             print(f"[GPU->DRIVE-OK] Thành phẩm {part} đã sẵn sàng trên Google Drive!", flush=True)
 
         if pull_final_video:
@@ -846,6 +770,8 @@ def main() -> int:
     ap.add_argument("--vi-voice", default="Ngọc Huyền")
     ap.add_argument("--en-voice", default="emily")
     ap.add_argument("--instance", type=int, required=True)
+    ap.add_argument("--offer-id", type=int, default=0, help="Offer ID de tu dong ghi Blacklist neu fail NVENC")
+    ap.add_argument("--gpu-name", default="", help="Ten GPU de ghi kem Blacklist neu fail NVENC")
     ap.add_argument("--host", required=True)
     ap.add_argument("--port", type=int, required=True)
     ap.add_argument("--alt-host", default="")
@@ -897,6 +823,20 @@ def main() -> int:
         succeeded = True
         print("[ALL-GPU-WORK-DONE]", flush=True)
         return 0
+    except Exception as exc:
+        if is_bad_nvenc_error(str(exc)):
+            bl_oid = int(args.offer_id or 0)
+            bl_gpu = str(args.gpu_name or "")
+            if not bl_oid or not bl_gpu:
+                try:
+                    info = next((x for x in list_instances() if int(x.get("id", 0)) == int(args.instance)), {})
+                    bl_oid = bl_oid or int(info.get("ask_contract_id") or info.get("bundle_id") or 0)
+                    bl_gpu = bl_gpu or str(info.get("gpu_name") or "Unknown GPU")
+                except Exception:
+                    pass
+            if bl_oid:
+                blacklist_offer(bl_oid, bl_gpu, f"Fail NVENC trong run_p1_p2_gpu (instance `{args.instance}`): {str(exc)[:180]}")
+        raise
     finally:
         # Dọn bí mật trên GPU & xóa cache bridge tạm trước khi hủy máy
         try:
@@ -905,7 +845,7 @@ def main() -> int:
             pass
         if bridge_root and succeeded:
             try:
-                subprocess.run(["rclone", "purge", f"{bridge_root}/{series_dir.name}"], capture_output=True, timeout=60)
+                subprocess.run(["rclone", "purge", f"{bridge_root}/{series_dir.name}"], capture_output=True, timeout=60, creationflags=_NO_WIN)
             except Exception:
                 pass
         if (

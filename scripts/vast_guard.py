@@ -7,6 +7,7 @@ Cơ chế bảo vệ & tự hủy GPU Vast.ai (Auto-Destroy Failsafe):
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import re
@@ -46,6 +47,68 @@ def _load_gpu_notes() -> tuple[set[int], set[int]]:
                 elif section == "black":
                     blacklist.add(oid)
     return whitelist, blacklist
+
+
+def blacklist_offer(offer_id: int, gpu_name: str, reason: str, sync_drive: bool = True) -> bool:
+    """Tự động thêm offer_id lỗi vào mục `## 2. Danh Sách Đen` trong vast_gpu_notes.md và Dual-Sync Drive."""
+    oid = int(offer_id or 0)
+    if oid <= 0 or not NOTES_PATH.is_file():
+        return False
+
+    _, existing_black = _load_gpu_notes()
+    if oid in existing_black:
+        return False
+
+    safe_gpu = re.sub(r"\s+", " ", re.sub(r"[\r\n]+", " ", str(gpu_name or "Unknown GPU")).replace("|", "/")).strip()
+    safe_reason = re.sub(r"\s+", " ", re.sub(r"[\r\n]+", " ", str(reason or "Lỗi GPU không rõ")).replace("|", "/")).strip()[:260]
+    today_iso = datetime.date.today().isoformat()
+    new_row = f"| `{oid}` | {safe_gpu} | {safe_reason} ({today_iso}). |"
+
+    lines = NOTES_PATH.read_text(encoding="utf-8").splitlines()
+    sec2_idx = -1
+    insert_idx = -1
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if s.startswith("## 2."):
+            sec2_idx = i
+            continue
+        if sec2_idx >= 0:
+            if s.startswith("## "):
+                insert_idx = i
+                break
+            if s.startswith("|"):
+                insert_idx = i + 1
+
+    if sec2_idx < 0:
+        return False
+    if insert_idx < 0:
+        insert_idx = len(lines)
+
+    if insert_idx < len(lines) and lines[insert_idx].strip().startswith("## "):
+        lines.insert(insert_idx, new_row)
+        lines.insert(insert_idx + 1, "")
+    else:
+        lines.insert(insert_idx, new_row)
+
+    NOTES_PATH.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    print(f"[BLACKLIST-ADDED] Offer #{oid} ({safe_gpu}): {safe_reason}", flush=True)
+
+    if sync_drive:
+        try:
+            r = subprocess.run(
+                ["rclone", "copyto", str(NOTES_PATH), "gdrive:MT-Video/vast_gpu_notes.md"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                creationflags=_NO_WIN,
+            )
+            if r.returncode == 0:
+                print("[BLACKLIST-SYNC] Dual-synced vast_gpu_notes.md -> gdrive:MT-Video/", flush=True)
+            else:
+                print(f"[BLACKLIST-SYNC-WARN] rclone rc={r.returncode}: {(r.stderr or '').strip()[:120]}", flush=True)
+        except Exception as exc:
+            print(f"[BLACKLIST-SYNC-WARN] {exc}", flush=True)
+    return True
 
 
 def _is_dual_nvenc(gpu_name: str) -> bool:
@@ -193,6 +256,12 @@ def main() -> int:
     p_dest = sub.add_parser("destroy", help="Huy ngay GPU instance va xac nhan")
     p_dest.add_argument("--instance", type=int, required=True)
 
+    p_bl = sub.add_parser("blacklist", help="Them offer_id loi vao Danh Sach Den vast_gpu_notes.md va sync Drive")
+    p_bl.add_argument("--offer-id", type=int, required=True)
+    p_bl.add_argument("--gpu-name", default="Unknown GPU")
+    p_bl.add_argument("--reason", required=True)
+    p_bl.add_argument("--no-sync", action="store_true")
+
     p_find = sub.add_parser("find-gpu", help="Tim GPU Vast.ai toi uu P/P (<= $0.20/h, RTX 40xx, mang re, loc Blacklist)")
     p_find.add_argument("--max-dph", type=float, default=0.20)
     p_find.add_argument("--min-disk", type=int, default=60)
@@ -226,6 +295,11 @@ def main() -> int:
 
     if args.cmd == "destroy":
         destroy_instance(args.instance)
+        return 0
+
+    if args.cmd == "blacklist":
+        added = blacklist_offer(args.offer_id, args.gpu_name, args.reason, sync_drive=(not args.no_sync))
+        print("ADDED" if added else "SKIPPED_EXISTS", flush=True)
         return 0
 
     if args.cmd == "find-gpu":
@@ -264,7 +338,7 @@ def main() -> int:
         best = offers[0]["id"]
         print(
             f"\nCreate command (best #{best}):\n"
-            f'  .venv\\Scripts\\vastai.exe create instance {best} --image nvidia/cuda:13.2.1-cudnn-runtime-ubuntu24.04 '
+            f'  .venv\\Scripts\\vastai.exe create instance {best} --image "${{VAST_DOCKER_IMAGE:-nvidia/cuda:13.2.1-cudnn-runtime-ubuntu24.04}}" '
             f'--disk {args.min_disk} --ssh --direct --env "-e NVIDIA_DRIVER_CAPABILITIES=all"'
         )
         return 0

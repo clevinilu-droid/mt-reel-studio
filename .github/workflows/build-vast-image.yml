@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
     paths:
-      - "docker/Dockerfile"
+      - "docker/Dockerfile.vast"
       - ".github/workflows/build-vast-image.yml"
   workflow_dispatch:
 
@@ -39,12 +39,14 @@ jobs:
         id: meta
         run: echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/mt-reel-vast" >> "$GITHUB_OUTPUT"
 
-      - name: Build and push Vast.ai image
+      - name: Build and push Vast.ai CUDA 13.2 image
         uses: docker/build-push-action@v6
         with:
           context: ./docker
-          file: ./docker/Dockerfile
+          file: ./docker/Dockerfile.vast
           push: true
-          tags: ${{ steps.meta.outputs.image }}:latest
+          tags: |
+            ${{ steps.meta.outputs.image }}:cuda13.2
+            ${{ steps.meta.outputs.image }}:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

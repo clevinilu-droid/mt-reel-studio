@@ -17,6 +17,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 
 def probe_video(video: Path) -> dict:
     cmd = [
@@ -26,7 +28,7 @@ def probe_video(video: Path) -> dict:
         "-show_entries", "format=duration",
         "-of", "json", str(video),
     ]
-    data = json.loads(subprocess.check_output(cmd, text=True))
+    data = json.loads(subprocess.check_output(cmd, text=True, creationflags=_NO_WIN))
     st = data["streams"][0]
     num, den = st["r_frame_rate"].split("/")
     fps = round(float(num) / float(den), 3) if float(den) else 30.0
@@ -140,6 +142,75 @@ def _parse_box(spec: str) -> dict[str, int]:
     return {"x": parts[0], "y": parts[1], "w": parts[2], "h": parts[3]}
 
 
+def _extract_frames_pynv(video: Path, timestamps: np.ndarray) -> list[np.ndarray] | None:
+    """Trích toàn bộ frame mẫu trong 1 tiến trình Python bằng PyNvVideoCodec SimpleDecoder (~2-3s)."""
+    try:
+        import PyNvVideoCodec as nvc  # type: ignore
+    except ImportError:
+        return None
+
+    dec = None
+    try:
+        dec = nvc.SimpleDecoder(
+            str(video),
+            use_device_memory=False,
+            output_color_type=nvc.OutputColorType.RGB,
+        )
+        total_frames = len(dec)
+        if total_frames <= 0:
+            return None
+
+        meta = probe_video(video)
+        fps_val = float(meta.get("fps") or 30.0)
+        indices: list[int] = []
+        for ts in timestamps:
+            ts_f = float(ts)
+            idx = -1
+            if hasattr(dec, "get_index_from_time_in_seconds"):
+                try:
+                    idx = int(dec.get_index_from_time_in_seconds(ts_f))
+                except Exception:
+                    idx = -1
+            if idx < 0:
+                idx = int(round(ts_f * fps_val))
+            indices.append(max(0, min(total_frames - 1, idx)))
+
+        frames_bgr: list[np.ndarray] = []
+        use_batch = hasattr(dec, "get_batch_frames_by_index")
+        batch_sz = 32
+        for pos in range(0, len(indices), batch_sz):
+            b_idx = indices[pos : pos + batch_sz]
+            raw_batch = None
+            if use_batch:
+                try:
+                    raw_batch = dec.get_batch_frames_by_index(b_idx)
+                    if len(raw_batch) != len(b_idx):
+                        raw_batch = None
+                        use_batch = False
+                except Exception:
+                    raw_batch = None
+                    use_batch = False
+            if raw_batch is None:
+                raw_batch = [dec[i] for i in b_idx]
+            for fr in raw_batch:
+                arr = np.asarray(fr)
+                if arr.ndim == 3 and arr.shape[2] >= 3:
+                    frames_bgr.append(cv2.cvtColor(np.ascontiguousarray(arr[..., :3]), cv2.COLOR_RGB2BGR))
+                else:
+                    raise ValueError(f"Unexpected frame shape from PyNvVideoCodec RGB: {arr.shape}")
+
+        if len(frames_bgr) == len(indices):
+            print(f"[STEP2-PYNV] Extracted {len(frames_bgr)} frames via single PyNvVideoCodec decoder!", flush=True)
+            return frames_bgr
+        return None
+    except Exception as exc:
+        print(f"[STEP2-PYNV-FALLBACK] PyNvVideoCodec extraction unavailable ({exc}); falling back to ffmpeg.", flush=True)
+        return None
+    finally:
+        if dec is not None:
+            del dec
+
+
 def build_contact_grids(
     video: Path,
     duration: float,
@@ -156,43 +227,45 @@ def build_contact_grids(
     n_samples = min(n_samples, 360)  # tối đa ~22 tờ grid cho phim 3 tiếng
     timestamps = np.linspace(3.0, max(4.0, duration - 3.0), num=n_samples)
 
-    sampled_frames: list[np.ndarray] = []
-    with tempfile.TemporaryDirectory() as td:
-        td_p = Path(td)
-        # Dùng input seeking (-ss trước -i) song song để trích nhanh trong vài giây thay vì decode cả phim
-        from concurrent.futures import ThreadPoolExecutor
+    sampled_frames = _extract_frames_pynv(video, timestamps)
+    if sampled_frames is None:
+        sampled_frames = []
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            # Dùng input seeking (-ss trước -i) song song để trích nhanh nếu không có PyNvVideoCodec
+            from concurrent.futures import ThreadPoolExecutor
 
-        has_cuda = False
-        try:
-            has_cuda = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=4).returncode == 0
-        except Exception:
-            pass
+            has_cuda = False
+            try:
+                has_cuda = subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=4, creationflags=_NO_WIN).returncode == 0
+            except Exception:
+                pass
 
-        def _grab(pair: tuple[int, float]) -> Path | None:
-            idx, ts = pair
-            out_img = td_p / f"f_{idx:04d}.jpg"
-            if has_cuda:
+            def _grab(pair: tuple[int, float]) -> Path | None:
+                idx, ts = pair
+                out_img = td_p / f"f_{idx:04d}.jpg"
+                if has_cuda:
+                    r = subprocess.run([
+                        "ffmpeg", "-y", "-v", "error", "-hwaccel", "cuda",
+                        "-ss", f"{ts:.2f}", "-i", str(video),
+                        "-frames:v", "1", "-q:v", "3", str(out_img),
+                    ], capture_output=True, creationflags=_NO_WIN)
+                    if r.returncode == 0 and out_img.is_file():
+                        return out_img
                 r = subprocess.run([
-                    "ffmpeg", "-y", "-v", "error", "-hwaccel", "cuda",
+                    "ffmpeg", "-y", "-v", "error",
                     "-ss", f"{ts:.2f}", "-i", str(video),
                     "-frames:v", "1", "-q:v", "3", str(out_img),
-                ], capture_output=True)
-                if r.returncode == 0 and out_img.is_file():
-                    return out_img
-            r = subprocess.run([
-                "ffmpeg", "-y", "-v", "error",
-                "-ss", f"{ts:.2f}", "-i", str(video),
-                "-frames:v", "1", "-q:v", "3", str(out_img),
-            ], capture_output=True)
-            return out_img if r.returncode == 0 and out_img.is_file() else None
+                ], capture_output=True, creationflags=_NO_WIN)
+                return out_img if r.returncode == 0 and out_img.is_file() else None
 
-        with ThreadPoolExecutor(max_workers=12 if has_cuda else 6) as pool:
-            img_paths = list(pool.map(_grab, enumerate(timestamps)))
-        for p in img_paths:
-            if p is not None:
-                fr = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
-                if fr is not None:
-                    sampled_frames.append(fr)
+            with ThreadPoolExecutor(max_workers=12 if has_cuda else 6) as pool:
+                img_paths = list(pool.map(_grab, enumerate(timestamps)))
+            for p in img_paths:
+                if p is not None:
+                    fr = cv2.imdecode(np.fromfile(str(p), dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if fr is not None:
+                        sampled_frames.append(fr)
 
     if not sampled_frames:
         raise RuntimeError(f"Khong trich duoc khung hinh nao tu {video}")

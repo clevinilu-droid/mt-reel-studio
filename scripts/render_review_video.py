@@ -18,6 +18,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -26,6 +27,8 @@ from typing import Any
 
 import numpy as np
 from PIL import Image
+
+_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 TARGET_SR = 48000
 TARGET_FPS = 30
@@ -104,22 +107,31 @@ def probe_video_info(video_path: Path) -> dict[str, Any]:
     out = subprocess.check_output(
         [
             "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=width,height,sample_aspect_ratio,display_aspect_ratio:format=duration",
+            "-show_entries", "stream=codec_type,width,height,sample_aspect_ratio,display_aspect_ratio,color_space,color_range,duration,nb_frames:format=duration",
             "-of", "json", str(video_path),
         ],
         text=True,
         encoding="utf-8",
+        creationflags=_NO_WIN,
     )
     d = json.loads(out)
-    st = (d.get("streams") or [{}])[0]
-    dur = float((d.get("format") or {}).get("duration") or 0.0)
+    streams = d.get("streams") or []
+    st = next((s for s in streams if s.get("codec_type") == "video"), {})
+    au = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    fmt_dur = float((d.get("format") or {}).get("duration") or 0.0)
+    v_dur = float(st.get("duration") or fmt_dur or 0.0)
+    a_dur = float(au.get("duration") or fmt_dur or 0.0)
     return {
         "width": int(st.get("width") or 1080),
         "height": int(st.get("height") or 1920),
         "sar": st.get("sample_aspect_ratio") or "1:1",
         "dar": st.get("display_aspect_ratio") or "16:9",
-        "duration": dur,
+        "color_space": str(st.get("color_space") or "bt709").lower(),
+        "color_range": str(st.get("color_range") or "tv").lower(),
+        "duration": fmt_dur or v_dur,
+        "video_duration": v_dur,
+        "audio_duration": a_dur,
+        "nb_frames": int(st["nb_frames"]) if str(st.get("nb_frames") or "").isdigit() else 0,
     }
 
 
@@ -540,6 +552,7 @@ def _encode_pcm_to_aac(pcm16: np.ndarray, out_path: Path, bitrate: str = "192k")
             str(out_path),
         ],
         stdin=subprocess.PIPE,
+        creationflags=_NO_WIN,
     )
     assert proc.stdin is not None
     proc.stdin.write(pcm16.tobytes())
@@ -598,6 +611,7 @@ def _time_fit_clip(wav: np.ndarray, max_dur_s: float, max_tempo: float = 1.18) -
         ],
         input=pcm_in.tobytes(),
         capture_output=True,
+        creationflags=_NO_WIN,
     )
     if r.returncode != 0 or not r.stdout:
         raise RuntimeError(f"FFmpeg atempo failed: {r.stderr.decode('utf-8', 'ignore')[:200]}")
@@ -650,6 +664,7 @@ def build_review_audio(
         dec = subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-i", str(remix_voice_file), "-f", "f32le", "-ac", "1", "-ar", str(TARGET_SR), "pipe:1"],
             capture_output=True,
+            creationflags=_NO_WIN,
         )
         if dec.returncode != 0 or not dec.stdout:
             raise RuntimeError(f"FFmpeg decode failed for {remix_voice_file}: {dec.stderr.decode('utf-8', 'ignore')[:200]}")
@@ -959,10 +974,54 @@ def _probe_nvdec(source_video: Path) -> bool:
             ["ffmpeg", "-y", "-v", "error", "-hwaccel", "cuda", "-ss", "1.0", "-i", str(source_video), "-frames:v", "2", "-f", "null", "-"],
             capture_output=True,
             timeout=10,
+            creationflags=_NO_WIN,
         )
         return r.returncode == 0
     except Exception:
         return False
+
+
+def _probe_h264_nvenc() -> bool:
+    try:
+        chk = subprocess.run(
+            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"],
+            capture_output=True,
+            timeout=15,
+            creationflags=_NO_WIN,
+        )
+        return chk.returncode == 0
+    except Exception:
+        return False
+
+
+def _resolve_render_backend(requested: str, allow_cpu: bool) -> str:
+    """Chọn backend render: auto -> ưu tiên cuda_zerocopy (PyNvVideoCodec + PyTorch CUDA + h264_nvenc), fallback ffmpeg."""
+    req = str(requested or "auto").strip().lower()
+    if req == "ffmpeg":
+        return "ffmpeg"
+    if allow_cpu and req == "auto":
+        return "ffmpeg"
+    has_pynv = False
+    has_cuda = False
+    try:
+        import PyNvVideoCodec as _nvc  # type: ignore  # noqa: F401
+        has_pynv = hasattr(_nvc, "SimpleDecoder")
+    except Exception:
+        has_pynv = False
+    try:
+        import torch  # type: ignore
+        has_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        has_cuda = False
+    if req == "cuda_zerocopy":
+        if not (has_pynv and has_cuda):
+            raise RuntimeError(f"FATAL: --render-backend cuda_zerocopy requires PyNvVideoCodec + CUDA (pynv={has_pynv}, cuda={has_cuda})")
+        if not _probe_h264_nvenc():
+            raise RuntimeError("FATAL: h264_nvenc unavailable on GPU for cuda_zerocopy.")
+        return "cuda_zerocopy"
+    if has_pynv and has_cuda and _probe_h264_nvenc():
+        return "cuda_zerocopy"
+    return "ffmpeg"
 
 
 def _auto_render_workers(requested: int, use_nvenc: bool) -> int:
@@ -979,6 +1038,7 @@ def _auto_render_workers(requested: int, use_nvenc: bool) -> int:
             ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
             text=True,
             timeout=5,
+            creationflags=_NO_WIN,
         ).strip().splitlines()[0]
         parts = [p.strip() for p in info.split(",")]
         gpu_name = parts[0].lower() if parts else ""
@@ -994,6 +1054,421 @@ def _auto_render_workers(requested: int, use_nvenc: bool) -> int:
         return min(cap, max(4, cpu_cores // 2))
     cap = 3 if low_vram else 4
     return min(cap, max(2, cpu_cores // 3))
+
+
+def _nv12_to_rgb_bt(nv12_u8: Any, src_h: int, src_w: int, src_cs: str, src_range: str, dtype: Any) -> Any:
+    """Giải mã NV12 (N, H+H//2, W) CUDA uint8 sang RGB (N, 3, H, W) float [0,1] theo ma trận màu chuẩn (chống ám xanh)."""
+    import torch
+    import torch.nn.functional as F
+
+    y_p = nv12_u8[:, :src_h, :].to(dtype).unsqueeze(1)  # (N,1,H,W)
+    uv = nv12_u8[:, src_h:, :].to(dtype)
+    u_s = uv[:, :, 0::2].unsqueeze(1)
+    v_s = uv[:, :, 1::2].unsqueeze(1)
+    u_p = F.interpolate(u_s, size=(src_h, src_w), mode="bilinear", align_corners=False)
+    v_p = F.interpolate(v_s, size=(src_h, src_w), mode="bilinear", align_corners=False)
+
+    is_full = src_range in ("pc", "jpeg", "full")
+    if is_full:
+        y = y_p / 255.0
+        u = (u_p - 128.0) / 255.0
+        v = (v_p - 128.0) / 255.0
+    else:
+        y = (y_p - 16.0) / 219.0
+        u = (u_p - 128.0) / 224.0
+        v = (v_p - 128.0) / 224.0
+
+    is_bt601 = any(k in src_cs for k in ("601", "bt470", "smpte170"))
+    if is_bt601:
+        r = y + 1.402000 * v
+        g = y - 0.344136 * u - 0.714136 * v
+        b = y + 1.772000 * u
+    else:
+        # ITU-R BT.709
+        r = y + 1.574800 * v
+        g = y - 0.187324 * u - 0.468124 * v
+        b = y + 1.855600 * u
+    return torch.clamp(torch.cat([r, g, b], dim=1), 0.0, 1.0)
+
+
+def _rgb_to_nv12_bt709_tv(rgb: Any, out_h: int, out_w: int) -> Any:
+    """Chuyển RGB (N, 3, H, W) [0,1] -> NV12 BT.709 limited range (N, H+H//2, W) uint8 chuẩn YouTube."""
+    import torch
+    import torch.nn.functional as F
+
+    r = rgb[:, 0:1]
+    g = rgb[:, 1:2]
+    b = rgb[:, 2:3]
+    y = 16.0 + 219.0 * (0.2126 * r + 0.7152 * g + 0.0722 * b)
+    u = 128.0 + 224.0 * (-0.114572 * r - 0.385428 * g + 0.500000 * b)
+    v = 128.0 + 224.0 * (0.500000 * r - 0.454153 * g - 0.045847 * b)
+
+    uv_h, uv_w = out_h // 2, out_w // 2
+    u_sub = F.avg_pool2d(u, kernel_size=2, stride=2)
+    v_sub = F.avg_pool2d(v, kernel_size=2, stride=2)
+
+    n = rgb.shape[0]
+    nv12 = torch.empty((n, out_h + uv_h, out_w), dtype=torch.uint8, device=rgb.device)
+    nv12[:, :out_h, :] = torch.clamp(y.squeeze(1) + 0.5, 16.0, 235.0).to(torch.uint8)
+    nv12[:, out_h:, 0::2] = torch.clamp(u_sub.squeeze(1) + 0.5, 16.0, 240.0).to(torch.uint8)
+    nv12[:, out_h:, 1::2] = torch.clamp(v_sub.squeeze(1) + 0.5, 16.0, 240.0).to(torch.uint8)
+    return nv12
+
+
+def _cas_sharpen_rgb_luma(rgb: Any, strength: float) -> Any:
+    """Áp CAS 0.22 trên độ sáng luma BT.709 để sắc nét đồng đều, không viền màu."""
+    if strength <= 0.0:
+        return rgb
+    import torch
+    import torch.nn.functional as F
+
+    y = 0.2126 * rgb[:, 0:1] + 0.7152 * rgb[:, 1:2] + 0.0722 * rgb[:, 2:3]
+    p = F.pad(y, (1, 1, 1, 1), mode="replicate")
+    top = p[:, :, :-2, 1:-1]
+    bot = p[:, :, 2:, 1:-1]
+    left = p[:, :, 1:-1, :-2]
+    right = p[:, :, 1:-1, 2:]
+    mn = torch.minimum(torch.minimum(top, bot), torch.minimum(left, right))
+    mn = torch.minimum(mn, y)
+    mx = torch.maximum(torch.maximum(top, bot), torch.maximum(left, right))
+    mx = torch.maximum(mx, y)
+    amp = torch.clamp(torch.minimum(mn, 1.0 - mx) / torch.clamp(mx, min=1e-4), 0.0, 1.0)
+    w = -amp * (0.125 + 0.075 * strength)
+    y_sharp = torch.clamp((y + w * (top + bot + left + right)) / torch.clamp(1.0 + 4.0 * w, min=1e-4), 0.0, 1.0)
+    return torch.clamp(rgb + (y_sharp - y), 0.0, 1.0)
+
+
+def _run_zerocopy_shard_worker(spec_path: Path, raw_out: Path, done_json: Path, worker_id: int) -> int:
+    """Worker độc lập Zero-Copy CUDA: mở DUY NHẤT 1 PyNvVideoCodec.SimpleDecoder + 1 pipe ffmpeg h264_nvenc."""
+    import PyNvVideoCodec as nvc  # type: ignore
+    import torch
+    import torch.nn.functional as F
+
+    spec = json.loads(spec_path.read_text(encoding="utf-8"))
+    source_video = str(spec["source_video"])
+    cuts = spec["cuts"]
+    crop_y = int(spec["crop_y"])
+    crop_h = int(spec["crop_h"])
+    eff_src_h = int(spec["src_h"])
+    src_w = int(spec["src_w"])
+    src_cs = str(spec.get("color_space") or "bt709")
+    src_range = str(spec.get("color_range") or "tv")
+    center_w = int(spec["center_w"])
+    center_x = int(spec["center_x"])
+    wm_path = Path(spec["wm_png"]) if spec.get("wm_png") else None
+    wm_w = int(spec.get("wm_w") or 0)
+    wm_h = int(spec.get("wm_h") or 0)
+    batch_sz = max(1, int(spec.get("decode_batch") or 16))
+    expected_frames = sum(int(c["frames"]) for c in cuts)
+
+    device = torch.device("cuda")
+    dtype = torch.float16 if torch.cuda.get_device_capability(0)[0] >= 7 else torch.float32
+
+    # Precompute box blur kernel 1D khớp boxblur=7:1 trên nền 160x90
+    k_box = torch.full((3, 1, 1, 15), 1.0 / 15.0, device=device, dtype=dtype)
+    k_box_v = torch.full((3, 1, 15, 1), 1.0 / 15.0, device=device, dtype=dtype)
+
+    # Precompute edge shadow 28px hai bên khung giữa (không tốn RAM ảnh RGBA 1920x1080)
+    edge_w = 28
+    ramp_left_keep = (1.0 - torch.linspace(110.0 / 255.0, 0.0, edge_w, device=device, dtype=dtype)).view(1, 1, 1, edge_w)
+    ramp_right_keep = (1.0 - torch.linspace(0.0, 110.0 / 255.0, edge_w, device=device, dtype=dtype)).view(1, 1, 1, edge_w)
+
+    # Preload moving watermark trên GPU
+    wm_rgb_t = None
+    wm_a_t = None
+    x_min = center_x + 18
+    x_max = max(x_min + 20, center_x + center_w - wm_w - 18)
+    dx = max(1, x_max - x_min)
+    sub_top_y = int(round(1265.0 * OUT_H / float(crop_h)))
+    y_min = 48
+    y_max = max(y_min + 20, sub_top_y - wm_h - 18)
+    dy = max(1, y_max - y_min)
+    if wm_path is not None and wm_path.is_file() and wm_w > 0 and wm_h > 0:
+        wm_arr = np.asarray(Image.open(wm_path).convert("RGBA"), dtype=np.float32) / 255.0
+        wm_rgb_t = torch.from_numpy(wm_arr[..., :3]).permute(2, 0, 1).contiguous().to(device=device, dtype=dtype).unsqueeze(0)
+        wm_a_t = torch.from_numpy(wm_arr[..., 3:4]).permute(2, 0, 1).contiguous().to(device=device, dtype=dtype).unsqueeze(0)
+
+    crop_w_z = 1038
+    crop_h_z = max(2, (int(eff_src_h * 0.96) // 2) * 2)
+    zx = max(0, (1080 - crop_w_z) // 2)
+    zy = max(0, (eff_src_h - crop_h_z) // 2)
+
+    raw_out.parent.mkdir(parents=True, exist_ok=True)
+    enc_cmd = [
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "rawvideo", "-pix_fmt", "nv12",
+        "-s", f"{OUT_W}x{OUT_H}", "-r", str(TARGET_FPS),
+        "-i", "pipe:0",
+        "-aspect", "16:9",
+        "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
+        "-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "19",
+        "-b:v", "5000k", "-maxrate", "8000k", "-bf", "0", "-g", "30", "-forced-idr", "1",
+        "-pix_fmt", "nv12",
+        "-f", "h264", str(raw_out),
+    ]
+
+    dec = nvc.SimpleDecoder(source_video, use_device_memory=True, output_color_type=nvc.OutputColorType.NATIVE)
+    total_src_frames = len(dec)
+    if total_src_frames <= 0:
+        raise RuntimeError(f"W{worker_id}: SimpleDecoder returned 0 frames for {source_video}")
+
+    enc = subprocess.Popen(enc_cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=8 * 1024 * 1024, creationflags=_NO_WIN)
+    assert enc.stdin is not None
+    frames_written = 0
+    t0 = time.time()
+    last_log = t0
+    use_batch = hasattr(dec, "get_batch_frames_by_index") and batch_sz > 1
+
+    def _compose_and_write(rgb_src: Any, cut: dict[str, Any], k_start: int) -> int:
+        nonlocal frames_written, last_log
+        n = int(rgb_src.shape[0])
+        dur_s = int(cut["frames"]) / float(TARGET_FPS)
+
+        if cut.get("alt_zoom") and rgb_src.shape[3] >= zx + crop_w_z and rgb_src.shape[2] >= zy + crop_h_z:
+            rgb_z = rgb_src[:, :, zy : zy + crop_h_z, zx : zx + crop_w_z]
+            rgb_src = F.interpolate(rgb_z, size=(eff_src_h, src_w), mode="bilinear", align_corners=False)
+
+        cropped = rgb_src[:, :, crop_y : crop_y + crop_h, :1080]
+
+        # Nền blur trên GPU (160x90 -> separable boxblur k=15 -> 1920x1080 -> brightness=-0.24, saturation=0.85)
+        bg = F.interpolate(cropped, size=(90, 160), mode="bilinear", align_corners=False)
+        bg = F.conv2d(F.pad(bg, (7, 7, 0, 0), mode="replicate"), k_box, groups=3)
+        bg = F.conv2d(F.pad(bg, (0, 0, 7, 7), mode="replicate"), k_box_v, groups=3)
+        bg = F.interpolate(bg, size=(OUT_H, OUT_W), mode="bilinear", align_corners=False)
+        bg = torch.clamp(bg - 0.24, 0.0, 1.0)
+        bg_l = 0.2126 * bg[:, 0:1] + 0.7152 * bg[:, 1:2] + 0.0722 * bg[:, 2:3]
+        canvas = torch.clamp(bg_l + 0.85 * (bg - bg_l), 0.0, 1.0)
+
+        # Khung giữa sắc nét (bicubic antialias trên FP32 tránh lỗi Half CUDA + CAS 0.22 + contrast=1.03, saturation=1.05)
+        fg = F.interpolate(cropped.float(), size=(OUT_H, center_w), mode="bicubic", align_corners=False, antialias=True).to(dtype)
+        fg = torch.clamp(fg, 0.0, 1.0)
+        fg = _cas_sharpen_rgb_luma(fg, 0.22)
+        fg = torch.clamp((fg - 0.5) * 1.03 + 0.5, 0.0, 1.0)
+        fg_l = 0.2126 * fg[:, 0:1] + 0.7152 * fg[:, 1:2] + 0.0722 * fg[:, 2:3]
+        fg = torch.clamp(fg_l + 1.05 * (fg - fg_l), 0.0, 1.0)
+
+        canvas[:, :, :, center_x : center_x + center_w] = fg
+        if center_x >= edge_w:
+            canvas[:, :, :, center_x - edge_w : center_x] *= ramp_left_keep
+        xr = center_x + center_w
+        if xr + edge_w <= OUT_W:
+            canvas[:, :, :, xr : xr + edge_w] *= ramp_right_keep
+
+        # Watermark chuyển động tam giác liên tục theo out_start_s
+        if wm_rgb_t is not None and wm_a_t is not None:
+            out_s = float(cut.get("out_start_s") or 0.0)
+            for j in range(n):
+                t_glob = out_s + (k_start + j) / float(TARGET_FPS)
+                wx = int(round(x_min + abs((t_glob * 28.0) % (2.0 * dx) - dx)))
+                wy = int(round(y_min + abs((t_glob * 19.0) % (2.0 * dy) - dy)))
+                wx = max(0, min(OUT_W - wm_w, wx))
+                wy = max(0, min(OUT_H - wm_h, wy))
+                roi = canvas[j : j + 1, :, wy : wy + wm_h, wx : wx + wm_w]
+                canvas[j : j + 1, :, wy : wy + wm_h, wx : wx + wm_w] = roi * (1.0 - wm_a_t) + wm_rgb_t * wm_a_t
+
+        # Fade 0.20s đầu/cuối Hồi
+        if (cut.get("fade_in") or cut.get("fade_out")) and dur_s >= 0.45:
+            gains: list[float] = []
+            for j in range(n):
+                t_loc = (k_start + j) / float(TARGET_FPS)
+                g_f = 1.0
+                if cut.get("fade_in") and t_loc < 0.20:
+                    g_f = min(g_f, max(0.0, t_loc / 0.20))
+                if cut.get("fade_out"):
+                    st_fo = max(0.05, dur_s - 0.20)
+                    if t_loc >= st_fo:
+                        g_f = min(g_f, max(0.0, (dur_s - t_loc) / 0.20))
+                gains.append(g_f)
+            if any(g < 0.999 for g in gains):
+                g_t = torch.tensor(gains, device=device, dtype=dtype).view(n, 1, 1, 1)
+                canvas *= g_t
+
+        nv12_out = _rgb_to_nv12_bt709_tv(canvas, OUT_H, OUT_W)
+        enc.stdin.write(nv12_out.cpu().numpy().tobytes())
+        frames_written += n
+        now = time.time()
+        if now - last_log >= 15.0 or frames_written == expected_frames:
+            fps_c = frames_written / max(1e-3, now - t0)
+            print(f"[ZC-W{worker_id}] {frames_written}/{expected_frames} frames ({fps_c:.1f} fps)", flush=True)
+            last_log = now
+        return n
+
+    try:
+        with torch.inference_mode():
+            for cut in cuts:
+                c_frames = int(cut["frames"])
+                start_idx = max(0, int(round(float(cut["src_start"]) * TARGET_FPS)))
+                idx_all = [min(total_src_frames - 1, start_idx + k) for k in range(c_frames)]
+                pos = 0
+                while pos < c_frames:
+                    chunk_idx = idx_all[pos : pos + batch_sz]
+                    decoded_tensors = None
+                    if use_batch:
+                        try:
+                            raw_b = dec.get_batch_frames_by_index(chunk_idx)
+                            if len(raw_b) == len(chunk_idx):
+                                decoded_tensors = [torch.from_dlpack(fr).clone() for fr in raw_b]
+                            else:
+                                use_batch = False
+                        except Exception as exc:
+                            print(f"[ZC-W{worker_id}] batch decode fallback to single ({exc})", flush=True)
+                            use_batch = False
+                    if decoded_tensors is None:
+                        decoded_tensors = [torch.from_dlpack(dec[i]).clone() for i in chunk_idx]
+                    nv12_batch = torch.stack(decoded_tensors, dim=0)
+                    rgb_batch = _nv12_to_rgb_bt(nv12_batch, eff_src_h, src_w, src_cs, src_range, dtype)
+                    _compose_and_write(rgb_batch, cut, pos)
+                    pos += len(chunk_idx)
+    finally:
+        del dec
+        if enc.stdin and not enc.stdin.closed:
+            enc.stdin.close()
+        err_bytes = enc.stderr.read() if enc.stderr else b""
+        rc_enc = enc.wait()
+        if rc_enc != 0:
+            raise RuntimeError(f"ZC-W{worker_id} h264_nvenc pipe failed rc={rc_enc}: {err_bytes.decode('utf-8', 'replace')[:300]}")
+
+    done_json.write_text(json.dumps({"worker_id": worker_id, "frames": frames_written}), encoding="utf-8")
+    return 0
+
+
+def _render_cuts_zerocopy(
+    cuts: list[dict[str, Any]],
+    source_video: Path,
+    crop_y: int,
+    crop_h: int,
+    watermark_path: Path | None,
+    audio_m4a: Path,
+    out_mp4: Path,
+    workers: int,
+    src_info: dict[str, Any],
+) -> dict[str, Any]:
+    """Điều phối shard tuần tự lớn trên GPU: chỉ mở 1 SimpleDecoder + 1 pipe h264_nvenc mỗi worker."""
+    tmp_dir = Path(tempfile.mkdtemp(prefix="review_zc_"))
+    procs: list[tuple[int, int, Path, Path, subprocess.Popen]] = []
+    try:
+        center_w, center_x = compute_center_box(crop_h)
+        wm_png: str = ""
+        wm_w = wm_h = 0
+        if watermark_path is not None and watermark_path.is_file():
+            p_wm, wm_w, wm_h = build_moving_watermark(watermark_path, tmp_dir / "moving_wm.png", target_w=96, opacity=0.15)
+            wm_png = str(p_wm)
+
+        eff_workers = _auto_render_workers(workers, use_nvenc=True)
+        # Chia cắt thành shard tuần tự cân bằng số frame (không bao giờ tách đôi 1 cut)
+        total_f_all = sum(int(c["frames"]) for c in cuts)
+        eff_workers = max(1, min(eff_workers, len(cuts)))
+        shards: list[list[dict[str, Any]]] = []
+        target_per_shard = max(1, math.ceil(total_f_all / eff_workers))
+        cur_shard: list[dict[str, Any]] = []
+        cur_f = 0
+        for c in cuts:
+            if cur_shard and len(shards) + 1 < eff_workers and cur_f >= target_per_shard:
+                shards.append(cur_shard)
+                cur_shard = []
+                cur_f = 0
+            cur_shard.append(c)
+            cur_f += int(c["frames"])
+        if cur_shard:
+            shards.append(cur_shard)
+
+        print(
+            f"[RENDER-ZC] {len(cuts)} cuts ({total_f_all} frames) | backend=cuda_zerocopy | shards={len(shards)} "
+            f"(1 SimpleDecoder + 1 h264_nvenc pipe/worker) | center={center_w}x{OUT_H}@x={center_x} "
+            f"| src_cs={src_info.get('color_space')}/{src_info.get('color_range')}",
+            flush=True,
+        )
+
+        t_ren = time.time()
+        for wid, sh_cuts in enumerate(shards):
+            sh_frames = sum(int(c["frames"]) for c in sh_cuts)
+            spec_p = tmp_dir / f"shard_{wid:02d}.json"
+            raw_p = tmp_dir / f"shard_{wid:02d}.h264"
+            done_p = tmp_dir / f"shard_{wid:02d}.done.json"
+            spec = {
+                "source_video": str(source_video),
+                "cuts": sh_cuts,
+                "crop_y": int(crop_y),
+                "crop_h": int(crop_h),
+                "src_h": int(src_info.get("height") or (crop_y + crop_h)),
+                "src_w": int(src_info.get("width") or 1080),
+                "color_space": str(src_info.get("color_space") or "bt709"),
+                "color_range": str(src_info.get("color_range") or "tv"),
+                "center_w": center_w,
+                "center_x": center_x,
+                "wm_png": wm_png,
+                "wm_w": wm_w,
+                "wm_h": wm_h,
+                "decode_batch": 16,
+            }
+            spec_p.write_text(json.dumps(spec), encoding="utf-8")
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-u", str(Path(__file__).resolve()),
+                    "--_zc-shard-spec", str(spec_p),
+                    "--_zc-raw-out", str(raw_p),
+                    "--_zc-done-json", str(done_p),
+                    "--_zc-worker-id", str(wid),
+                ],
+                creationflags=_NO_WIN,
+            )
+            procs.append((wid, sh_frames, raw_p, done_p, proc))
+
+        errs: list[str] = []
+        tot_got = 0
+        for wid, sh_frames, raw_p, done_p, proc in procs:
+            rc = proc.wait()
+            if rc != 0:
+                errs.append(f"W{wid} rc={rc}")
+                continue
+            if not raw_p.is_file() or raw_p.stat().st_size == 0 or not done_p.is_file():
+                errs.append(f"W{wid} missing output")
+                continue
+            got_f = int(json.loads(done_p.read_text(encoding="utf-8")).get("frames", 0))
+            if got_f != sh_frames:
+                errs.append(f"W{wid} frames {got_f} != {sh_frames}")
+            tot_got += got_f
+
+        if errs or tot_got != total_f_all:
+            raise RuntimeError(f"Zero-Copy shard render failed ({'; '.join(errs)}; frames={tot_got}/{total_f_all})")
+
+        out_mp4.parent.mkdir(parents=True, exist_ok=True)
+        mux_cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning",
+            "-f", "h264", "-r", str(TARGET_FPS), "-i", "pipe:0",
+            "-i", str(audio_m4a),
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "copy",
+            "-aspect", "16:9",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        mux = subprocess.Popen(mux_cmd, stdin=subprocess.PIPE, bufsize=8 * 1024 * 1024, creationflags=_NO_WIN)
+        assert mux.stdin is not None
+        try:
+            for _, _, raw_p, _, _ in procs:
+                with open(raw_p, "rb") as rf:
+                    shutil.copyfileobj(rf, mux.stdin, length=4 * 1024 * 1024)
+        finally:
+            if not mux.stdin.closed:
+                mux.stdin.close()
+            rc_mux = mux.wait()
+            if rc_mux != 0:
+                raise RuntimeError(f"Final ZC mux failed rc={rc_mux}")
+
+        dt_r = time.time() - t_ren
+        print(f"[RENDER-ZC-DONE] {tot_got} frames in {dt_r:.1f}s ({tot_got/max(1e-3,dt_r):.1f} fps)", flush=True)
+        return {
+            "total_cuts": len(cuts),
+            "total_frames": tot_got,
+            "render_seconds": round(dt_r, 2),
+            "render_backend": "cuda_zerocopy",
+        }
+    finally:
+        for _, _, _, _, proc in procs:
+            if proc.poll() is None:
+                proc.terminate()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def render_cuts_and_mux(
@@ -1027,11 +1502,7 @@ def render_cuts_and_mux(
 
         use_nvenc = False
         if not allow_cpu:
-            chk = subprocess.run(
-                ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.2", "-c:v", "h264_nvenc", "-f", "null", "-"],
-                capture_output=True,
-            )
-            use_nvenc = (chk.returncode == 0)
+            use_nvenc = _probe_h264_nvenc()
         if not use_nvenc and not allow_cpu:
             raise RuntimeError("FATAL: h264_nvenc unavailable on GPU.")
 
@@ -1117,7 +1588,7 @@ def render_cuts_and_mux(
                 "-f", "h264",
                 str(out_h264),
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, creationflags=_NO_WIN)
             if r.returncode != 0:
                 raise RuntimeError(f"Cut {idx_cut} failed: {r.stderr.strip()[:250]}")
             return out_h264
@@ -1173,7 +1644,7 @@ def render_cuts_and_mux(
                 "-f", "h264",
                 str(out_h264),
             ]
-            r = subprocess.run(cmd, capture_output=True, text=True)
+            r = subprocess.run(cmd, capture_output=True, text=True, creationflags=_NO_WIN)
             if r.returncode != 0:
                 raise RuntimeError(f"Batch {batch_idx} failed: {r.stderr.strip()[:250]}")
             return out_h264
@@ -1232,7 +1703,7 @@ def render_cuts_and_mux(
             "-movflags", "+faststart",
             str(out_mp4),
         ]
-        mux = subprocess.Popen(mux_cmd, stdin=subprocess.PIPE, bufsize=8 * 1024 * 1024)
+        mux = subprocess.Popen(mux_cmd, stdin=subprocess.PIPE, bufsize=8 * 1024 * 1024, creationflags=_NO_WIN)
         assert mux.stdin is not None
         try:
             for b_i in range(len(batches)):
@@ -1252,9 +1723,106 @@ def render_cuts_and_mux(
             "total_cuts": len(cuts),
             "total_frames": tot_f,
             "render_seconds": round(dt_r, 2),
+            "render_backend": "ffmpeg",
         }
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def run_output_qc(out_mp4: Path, final_info: dict[str, Any]) -> dict[str, Any]:
+    """QC tự động ngay trên GPU trước khi hủy máy: A/V sync, SAR/1080p, khoảng lặng >=4.5s, ám xanh cánh phải."""
+    errors: list[str] = []
+    width = int(final_info.get("width") or 0)
+    height = int(final_info.get("height") or 0)
+    sar = str(final_info.get("sar") or "")
+    v_dur = float(final_info.get("video_duration") or final_info.get("duration") or 0.0)
+    a_dur = float(final_info.get("audio_duration") or final_info.get("duration") or 0.0)
+    dur = float(final_info.get("duration") or max(v_dur, a_dur))
+    av_diff_s = abs(v_dur - a_dur)
+
+    if width != OUT_W or height != OUT_H:
+        errors.append(f"Resolution {width}x{height} != {OUT_W}x{OUT_H}")
+    if sar != "1:1":
+        errors.append(f"SAR {sar} != 1:1")
+    if av_diff_s > 0.05:
+        errors.append(f"AV_DIFF {av_diff_s:.3f}s > 0.05s (video={v_dur:.3f}s, audio={a_dur:.3f}s)")
+
+    # silencedetect >= 4.5s ở -35dB
+    long_silences: list[dict[str, float]] = []
+    sil_res = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-v", "info", "-i", str(out_mp4), "-af", "silencedetect=n=-35dB:d=4.5", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=300,
+        creationflags=_NO_WIN,
+    )
+    if sil_res.returncode != 0:
+        errors.append(f"silencedetect failed rc={sil_res.returncode}")
+    else:
+        cur_start: float | None = None
+        for ln in (sil_res.stderr or "").splitlines():
+            m_st = re.search(r"silence_start:\s*([0-9.]+)", ln)
+            if m_st:
+                cur_start = float(m_st.group(1))
+            m_du = re.search(r"silence_duration:\s*([0-9.]+)", ln)
+            if m_du:
+                s_dur = float(m_du.group(1))
+                long_silences.append({"start_s": round(cur_start or 0.0, 2), "duration_s": round(s_dur, 2)})
+                cur_start = None
+        if long_silences:
+            errors.append(f"Found {len(long_silences)} silence gap(s) >= 4.5s: {long_silences[:5]}")
+
+    # Kiểm tra màu cánh blur bên phải (x >= 1370) trên 2 khung hình mẫu: chống ám xanh lá NVDEC/filter
+    sample_times = [round(min(30.0, dur * 0.2), 2), round(min(600.0, dur * 0.7), 2)]
+    wing_samples: list[dict[str, Any]] = []
+    for ts in sample_times:
+        if dur <= 0.2:
+            continue
+        ts_c = max(0.0, min(dur - 0.1, ts))
+        raw_rgb = subprocess.run(
+            [
+                "ffmpeg", "-y", "-v", "error",
+                "-ss", f"{ts_c:.2f}", "-i", str(out_mp4),
+                "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ],
+            capture_output=True,
+            timeout=30,
+            creationflags=_NO_WIN,
+        )
+        expected_bytes = width * height * 3
+        if raw_rgb.returncode != 0 or len(raw_rgb.stdout) < expected_bytes or width < 1400 or height <= 0:
+            errors.append(f"Failed sampling RGB frame at t={ts_c:.2f}s for green-cast QC")
+            continue
+        arr = np.frombuffer(raw_rgb.stdout[:expected_bytes], dtype=np.uint8).reshape(height, width, 3)
+        right_wing = arr[:, 1370:, :].astype(np.float32)
+        mean_r = float(right_wing[..., 0].mean())
+        mean_g = float(right_wing[..., 1].mean())
+        mean_b = float(right_wing[..., 2].mean())
+        g_minus_r = mean_g - mean_r
+        wing_samples.append({
+            "t_s": ts_c,
+            "mean_r": round(mean_r, 2),
+            "mean_g": round(mean_g, 2),
+            "mean_b": round(mean_b, 2),
+            "g_minus_r": round(g_minus_r, 2),
+        })
+        if g_minus_r >= 15.0:
+            errors.append(f"Green cast on right blur wing at t={ts_c:.2f}s (mean_G-mean_R={g_minus_r:.2f} >= 15)")
+
+    return {
+        "passed": len(errors) == 0,
+        "width": width,
+        "height": height,
+        "sar": sar,
+        "video_dur_s": round(v_dur, 3),
+        "audio_dur_s": round(a_dur, 3),
+        "av_diff_s": round(av_diff_s, 3),
+        "long_silences": long_silences,
+        "wing_samples": wing_samples,
+        "errors": errors,
+    }
 
 
 _META_ACT_RE = re.compile(
@@ -1263,6 +1831,8 @@ _META_ACT_RE = re.compile(
     r"|chương\s+(?:[1-9]\d*|một|hai|ba|bốn|năm|sáu|bảy|tám|chín|mười))\b",
     flags=re.IGNORECASE,
 )
+_THOUSANDS_DOT_RE = re.compile(r"\b\d{1,3}(?:\.\d{3})+\b")
+_INTRO_SLANG_RE = re.compile(r"\b(?:các\s+con\s+vợ|mấy\s+ní)\b", flags=re.IGNORECASE)
 
 
 def validate_script_json(
@@ -1270,7 +1840,7 @@ def validate_script_json(
     src_dur: float = 14400.0,
     allow_legacy_act_labels: bool = False,
 ) -> dict[str, Any]:
-    """Kiểm định kịch bản: đủ từ, câu đơn gọn <=27 từ / <=135 ký tự, kể liền mạch không nhắc Hồi 1/2/3, 0 shot trùng."""
+    """Kiểm định kịch bản: đủ từ, câu đơn gọn <=27 từ / <=135 ký tự, ngắt phẩy hơi thở, số chữ, sạch 10 câu đầu, 0 shot trùng."""
     segs = script_data["segments"]
     words = sum(len(str(s["text_vi"]).split()) for s in segs)
     pauses = sum(float(s.get("pause_after_s", 0.30)) for s in segs)
@@ -1278,8 +1848,11 @@ def validate_script_json(
     short_coverage: list[int] = []
     bad_tts_segs: list[str] = []
     meta_act_ref_segs: list[int] = []
+    unpunctuated_long_segs: list[str] = []
+    thousands_dot_segs: list[str] = []
+    intro_slang_segs: list[str] = []
 
-    for s in segs:
+    for idx_seg, s in enumerate(segs):
         sid = int(s["id"])
         txt = str(s["text_vi"]).strip()
         w_cnt = len(txt.split())
@@ -1291,6 +1864,26 @@ def validate_script_json(
             bad_tts_segs.append(f"#{sid}:mid_punct")
         if _META_ACT_RE.search(txt):
             meta_act_ref_segs.append(sid)
+
+        # Mục 1.1: Chặn câu >= 18 từ không có dấu phẩy ',' hoặc có vế liên tiếp > 16 từ không ngắt phẩy
+        if w_cnt >= 18 and "," not in txt:
+            unpunctuated_long_segs.append(f"#{sid}:no_comma({w_cnt}w)")
+        else:
+            clauses = [c.strip() for c in re.split(r"[,!?;:.—]+", txt) if c.strip()]
+            longest_cl = max((len(c.split()) for c in clauses), default=0)
+            if longest_cl > 16:
+                unpunctuated_long_segs.append(f"#{sid}:clause({longest_cl}w)")
+
+        # Mục 1.2: Chặn số hàng nghìn viết dấu chấm kiểu 2.000 / 10.000
+        m_num = _THOUSANDS_DOT_RE.findall(txt)
+        if m_num:
+            thousands_dot_segs.append(f"#{sid}:{m_num}")
+
+        # Mục 1.3: Chặn từ lóng ("các con vợ", "mấy ní") trong 10 segment đầu tiên
+        if idx_seg < 10:
+            m_sl = _INTRO_SLANG_RE.findall(txt)
+            if m_sl:
+                intro_slang_segs.append(f"#{sid}:{m_sl}")
 
         shots = s.get("shots") or []
         assert len(shots) >= 1, f"Seg #{sid} thiếu shots"
@@ -1338,6 +1931,18 @@ def validate_script_json(
 
     if bad_tts_segs:
         raise AssertionError(f"Vi phạm chuẩn câu đơn TTS (<=27 từ, <=135 chars, 0 dấu ngắt giữa câu): {bad_tts_segs[:8]}")
+    if unpunctuated_long_segs and not allow_legacy_act_labels:
+        raise AssertionError(
+            f"Câu >=18 từ không có dấu phẩy hoặc vế liên tiếp >16 từ không ngắt phẩy (VieNeu-TTS dễ ngắt hơi sai): {unpunctuated_long_segs[:8]}"
+        )
+    if thousands_dot_segs and not allow_legacy_act_labels:
+        raise AssertionError(
+            f"Số hàng nghìn viết bằng dấu chấm (bắt buộc viết bằng chữ vd 'hai ngàn', 'mười ngàn'): {thousands_dot_segs[:8]}"
+        )
+    if intro_slang_segs and not allow_legacy_act_labels:
+        raise AssertionError(
+            f"Từ lóng ('các con vợ', 'mấy ní') xuất hiện trong 10 segment đầu tiên (~35-40s đầu giữ sạch quảng cáo): {intro_slang_segs[:8]}"
+        )
     if meta_act_ref_segs and not allow_legacy_act_labels:
         raise AssertionError(
             f"Lời đọc nhắc 'Hồi 1/2/3 / Mở đầu hồi...' (cần kể liền mạch 1 mạch): segs={meta_act_ref_segs[:8]}"
@@ -1354,12 +1959,25 @@ def validate_script_json(
         "est_minutes_4.5wps": round((words / 4.5 + pauses) / 60.0, 2),
         "total_unique_shots": len(used_intervals),
         "short_coverage_segs": short_coverage,
+        "unpunctuated_long_segs": unpunctuated_long_segs,
+        "thousands_dot_segs": thousands_dot_segs,
+        "intro_slang_segs": intro_slang_segs,
         "meta_act_ref_segs": meta_act_ref_segs,
         "dense_shot_chains": dense_shot_chains,
     }
 
 
 def main() -> int:
+    # Fast-path nội bộ cho shard worker Zero-Copy CUDA (không cần các arg điều phối chính)
+    if "--_zc-shard-spec" in sys.argv:
+        wp = argparse.ArgumentParser()
+        wp.add_argument("--_zc-shard-spec", type=Path, required=True)
+        wp.add_argument("--_zc-raw-out", type=Path, required=True)
+        wp.add_argument("--_zc-done-json", type=Path, required=True)
+        wp.add_argument("--_zc-worker-id", type=int, required=True)
+        wa = wp.parse_args()
+        return _run_zerocopy_shard_worker(wa._zc_shard_spec, wa._zc_raw_out, wa._zc_done_json, wa._zc_worker_id)
+
     ap = argparse.ArgumentParser(description="Render Review Phim AI 16:9 v3 (Cach 2: giu nguyen khung doc 648x1080)")
     ap.add_argument("--source-video", type=Path, default=None)
     ap.add_argument("--script-json", type=Path, required=True)
@@ -1375,7 +1993,8 @@ def main() -> int:
     ap.add_argument("--crop-y", type=int, default=CROP_Y)
     ap.add_argument("--crop-top-h", type=int, default=CROP_H)
     ap.add_argument("--workers", type=int, default=0, help="So worker render song song (0=tu dong toi uu theo GPU/CPU)")
-    ap.add_argument("--batch-cuts", type=int, default=18, help="So cut gop trong 1 phien ffmpeg de giam overhead khoi tao")
+    ap.add_argument("--batch-cuts", type=int, default=8, help="So cut gop trong 1 phien ffmpeg fallback (mac dinh 8 de tranh OOM NVDEC)")
+    ap.add_argument("--render-backend", choices=["auto", "cuda_zerocopy", "ffmpeg"], default="auto", help="Engine render: auto | cuda_zerocopy (PyNvVideoCodec+CUDA) | ffmpeg")
     ap.add_argument("--allow-cpu", action="store_true")
     ap.add_argument("--dry-run-hud", action="store_true", help="Kiem dinh script + xuat overlay sach mau (khong can GPU)")
     ap.add_argument("--audio-only-sync-srt", type=Path, default=None, help="Chi dung lai audio khop 100%% timeline SRT san co (khong render hinh)")
@@ -1491,23 +2110,55 @@ def main() -> int:
         paired_next_ids=paired_next_ids,
     )
     cuts = plan_video_cuts(placed, total_dur, src_dur=src_dur, max_broll_s=2.80)
-    render_meta = render_cuts_and_mux(
-        cuts=cuts,
-        source_video=args.source_video,
-        crop_y=crop_y,
-        crop_h=crop_h,
-        watermark_path=args.watermark,
-        audio_m4a=out_m4a,
-        out_mp4=out_mp4,
-        workers=args.workers,
-        allow_cpu=args.allow_cpu,
-        batch_cuts=args.batch_cuts,
-        src_h=int(info["height"]),
-    )
+    chosen_backend = _resolve_render_backend(args.render_backend, args.allow_cpu)
+    print(f"[RENDER-BACKEND] requested={args.render_backend} -> selected={chosen_backend}", flush=True)
+    if chosen_backend == "cuda_zerocopy":
+        try:
+            render_meta = _render_cuts_zerocopy(
+                cuts=cuts,
+                source_video=args.source_video,
+                crop_y=crop_y,
+                crop_h=crop_h,
+                watermark_path=args.watermark,
+                audio_m4a=out_m4a,
+                out_mp4=out_mp4,
+                workers=args.workers,
+                src_info=info,
+            )
+        except Exception as exc:
+            if args.render_backend == "cuda_zerocopy":
+                raise
+            print(f"[RENDER-FALLBACK] cuda_zerocopy failed ({exc}); falling back to ffmpeg (batch_cuts={args.batch_cuts})", flush=True)
+            render_meta = render_cuts_and_mux(
+                cuts=cuts,
+                source_video=args.source_video,
+                crop_y=crop_y,
+                crop_h=crop_h,
+                watermark_path=args.watermark,
+                audio_m4a=out_m4a,
+                out_mp4=out_mp4,
+                workers=args.workers,
+                allow_cpu=args.allow_cpu,
+                batch_cuts=args.batch_cuts,
+                src_h=int(info["height"]),
+            )
+    else:
+        render_meta = render_cuts_and_mux(
+            cuts=cuts,
+            source_video=args.source_video,
+            crop_y=crop_y,
+            crop_h=crop_h,
+            watermark_path=args.watermark,
+            audio_m4a=out_m4a,
+            out_mp4=out_mp4,
+            workers=args.workers,
+            allow_cpu=args.allow_cpu,
+            batch_cuts=args.batch_cuts,
+            src_h=int(info["height"]),
+        )
 
     final_info = probe_video_info(out_mp4)
-    if final_info["sar"] != "1:1":
-        raise RuntimeError(f"FATAL: Output SAR={final_info['sar']} (expected 1:1)!")
+    qc_result = run_output_qc(out_mp4, final_info)
 
     broll_max = max((c["frames"] / TARGET_FPS for c in cuts if not c["is_highlight"]), default=0.0)
     hl_total = sum((c["frames"] / TARGET_FPS for c in cuts if c["is_highlight"]), 0.0)
@@ -1529,9 +2180,12 @@ def main() -> int:
         "bgm_moods_used": used_moods,
         "bgm_transitions": max(0, len(span_report) - 1),
         "bgm_spans": span_report,
+        "qc": qc_result,
         **render_meta,
     }
     (args.out_dir / "review_report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+    if not qc_result["passed"]:
+        raise RuntimeError(f"FATAL: Auto-QC FAILED on GPU: {qc_result['errors']}")
     print("[REVIEW-COMPLETE]", json.dumps(report, ensure_ascii=False), flush=True)
     return 0
 

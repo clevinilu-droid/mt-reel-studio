@@ -13,17 +13,30 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shlex
-import shutil
 import subprocess
 import sys
 import time
 from pathlib import Path
 
-from vast_guard import VAST_EXE, _is_dual_nvenc, _load_gpu_notes, destroy_instance, find_gpu_offers, get_vast_key, list_instances
+from vast_guard import VAST_EXE, _is_dual_nvenc, _load_gpu_notes, blacklist_offer, destroy_instance, find_gpu_offers, get_vast_key, list_instances
+from vast_ssh import (
+    NO_WIN as _NO_WIN,
+    find_rclone_conf,
+    is_bad_nvenc_error,
+    is_ssh_boot_error,
+    mk_scp as _mk_scp,
+    mk_ssh as _mk_ssh,
+    push_file_if_changed as _push_file_if_changed,
+    push_file_stream as _push_file,
+    remote_file_sizes as _remote_file_sizes,
+    resolve_vast_docker_image,
+    run_detached_with_live_log as _run_detached_with_live_log,
+    ssh_pipe_secret as _ssh_pipe_secret,
+    ssh_run as _ssh_run,
+    wait_ssh_ready as _vast_wait_ssh_ready,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
-_NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -53,116 +66,13 @@ def _is_pid_alive(pid: int) -> bool:
 
 
 def _find_rclone_conf() -> Path:
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        cand = Path(appdata) / "rclone" / "rclone.conf"
-        if cand.is_file():
-            return cand
-    out = subprocess.check_output(["rclone", "config", "file"], text=True, timeout=10, creationflags=_NO_WIN)
-    for ln in out.splitlines():
-        p = Path(ln.strip())
-        if p.is_file() and p.name.endswith(".conf"):
-            return p
-    raise FileNotFoundError("Không tìm thấy rclone.conf")
+    p = find_rclone_conf(required=True)
+    assert p is not None
+    return p
 
 
-def _mk_ssh(ep: tuple[str, int]) -> list[str]:
-    return [
-        "ssh", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=20",
-        "-p", str(ep[1]), f"root@{ep[0]}",
-    ]
-
-
-def _mk_scp(ep: tuple[str, int]) -> list[str]:
-    return [
-        "scp", "-o", "StrictHostKeyChecking=no", "-o", "ConnectTimeout=15",
-        "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4",
-        "-P", str(ep[1]),
-    ]
-
-
-def _ssh_run(endpoints: list[tuple[str, int]], cmd: str, timeout: int = 180, tries: int = 6) -> str:
-    last_err = ""
-    for a in range(tries):
-        ep = endpoints[a % len(endpoints)]
-        try:
-            r = subprocess.run([*_mk_ssh(ep), cmd], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, creationflags=_NO_WIN)
-            if r.returncode == 0:
-                return r.stdout
-            last_err = (r.stderr or r.stdout or "").strip()[:240]
-        except subprocess.TimeoutExpired:
-            last_err = f"TimeoutExpired({timeout}s)"
-        time.sleep(min(8, 2 * (a + 1)))
-    raise RuntimeError(f"SSH failed: {last_err}")
-
-
-def _ssh_pipe_secret(endpoints: list[tuple[str, int]], text: str, remote_path: str) -> None:
-    parent = str(Path(remote_path).parent).replace("\\", "/")
-    payload = text.replace("\r\n", "\n").encode("utf-8")
-    for a in range(5):
-        ep = endpoints[a % len(endpoints)]
-        r = subprocess.run(
-            [*_mk_ssh(ep), f"mkdir -p {parent} && cat > {remote_path} && chmod 600 {remote_path}"],
-            input=payload,
-            capture_output=True,
-            timeout=30,
-            creationflags=_NO_WIN,
-        )
-        if r.returncode == 0:
-            return
-        time.sleep(2)
-    raise RuntimeError(f"Không thể ghi {remote_path}")
-
-
-def _push_file(endpoints: list[tuple[str, int]], local_p: Path, remote_p: str) -> None:
-    parent = shlex.quote(str(Path(remote_p).parent).replace("\\", "/"))
-    dst = shlex.quote(remote_p)
-    for a in range(5):
-        ep = endpoints[a % len(endpoints)]
-        with local_p.open("rb") as f:
-            r = subprocess.run(
-                [*_mk_ssh(ep), f"mkdir -p {parent} && cat > {dst}"],
-                stdin=f,
-                capture_output=True,
-                timeout=180,
-                creationflags=_NO_WIN,
-            )
-        if r.returncode == 0:
-            print(f"[PUSH] {local_p.name} -> {remote_p}", flush=True)
-            return
-        time.sleep(2)
-    raise RuntimeError(f"SSH push failed: {local_p}")
-
-
-def _remote_file_sizes(endpoints: list[tuple[str, int]], remote_paths: list[str]) -> dict[str, int]:
-    """Lấy kích thước các file tĩnh trên GPU trong 1 lệnh SSH để bỏ qua push trùng lặp."""
-    if not remote_paths:
-        return {}
-    quoted = " ".join(shlex.quote(p) for p in remote_paths)
-    try:
-        out = _ssh_run(endpoints, f"stat -c '%s %n' {quoted} 2>/dev/null || true", timeout=20, tries=2)
-    except Exception:
-        return {}
-    sizes: dict[str, int] = {}
-    for ln in out.splitlines():
-        parts = ln.strip().split(" ", 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            sizes[parts[1].strip()] = int(parts[0])
-    return sizes
-
-
-def _push_file_if_changed(
-    endpoints: list[tuple[str, int]],
-    local_p: Path,
-    remote_p: str,
-    remote_sizes: dict[str, int],
-) -> None:
-    """Chỉ đẩy file lên GPU nếu chưa có hoặc khác kích thước."""
-    if remote_sizes.get(remote_p) == local_p.stat().st_size:
-        print(f"[CACHE-HIT-ASSET] {local_p.name} -> {remote_p}", flush=True)
-        return
-    _push_file(endpoints, local_p, remote_p)
+def _wait_ssh_ready(inst_id: int, max_wait_s: int = 260) -> list[tuple[str, int]]:
+    return _vast_wait_ssh_ready(inst_id, list_instances, max_wait_s=max_wait_s)
 
 
 def _finalize_local_sync(args: argparse.Namespace) -> None:
@@ -202,126 +112,6 @@ def _pull_from_drive(drive_out: str, local_out: Path, name: str) -> None:
     if not out_mp4.is_file() or out_mp4.stat().st_size == 0:
         raise RuntimeError(f"Drive pull failed: thiếu hoặc rỗng {out_mp4}")
     print(f"[PULL-OK] {out_mp4.name} ({out_mp4.stat().st_size / 1e6:.1f} MB)", flush=True)
-
-
-def _wait_ssh_ready(inst_id: int, max_wait_s: int = 260) -> list[tuple[str, int]]:
-    t0 = time.time()
-    while time.time() - t0 < max_wait_s:
-        for inst in list_instances():
-            if int(inst.get("id", 0)) != inst_id:
-                continue
-            status = str(inst.get("actual_status") or "")
-            ssh_host = inst.get("ssh_host")
-            ssh_port = inst.get("ssh_port")
-            pub_ip = inst.get("public_ipaddr")
-            ports = inst.get("ports") or {}
-            direct_port = None
-            if "22/tcp" in ports and ports["22/tcp"]:
-                direct_port = int(ports["22/tcp"][0].get("HostPort") or 0) or None
-            if status == "running" and ssh_host and ssh_port:
-                eps: list[tuple[str, int]] = []
-                if pub_ip and direct_port:
-                    eps.append((str(pub_ip), int(direct_port)))
-                eps.append((str(ssh_host), int(ssh_port)))
-                for ep in eps:
-                    try:
-                        r = subprocess.run([*_mk_ssh(ep), "echo READY"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=12, creationflags=_NO_WIN)
-                        if r.returncode == 0 and "READY" in r.stdout:
-                            print(f"[SSH-READY] #{inst_id} via {ep}", flush=True)
-                            return eps
-                    except Exception:
-                        pass
-            print(f"[WAIT-GPU] #{inst_id} status={status} elapsed={int(time.time()-t0)}s", flush=True)
-        time.sleep(10)
-    raise TimeoutError(f"Instance #{inst_id} hung before SSH ready ({max_wait_s}s)")
-
-
-def _run_detached_with_live_log(
-    endpoints: list[tuple[str, int]],
-    job_name: str,
-    remote_cmd: str,
-    poll_sec: int = 12,
-    max_wall_sec: int = 3600,
-) -> None:
-    """Chạy lệnh nền setsid trên GPU (chống rớt SSH) và stream log live về local."""
-    sh_f = f"/workspace/run/{job_name}.sh"
-    log_f = f"/workspace/run/{job_name}.log"
-    done_f = f"/workspace/run/{job_name}.exit"
-
-    _ssh_pipe_secret(endpoints, f"#!/usr/bin/env bash\nset -o pipefail\n{remote_cmd}\n", sh_f)
-    _ssh_run(
-        endpoints,
-        f"rm -f {done_f} {log_f} && chmod +x {sh_f} && setsid -f bash -c 'bash {sh_f} > {log_f} 2>&1; echo $? > {done_f}' </dev/null >/dev/null 2>&1",
-        timeout=30,
-        tries=4,
-    )
-
-    t0 = time.time()
-    sent_bytes = 0
-    net_errs = 0
-    ep_idx = 0
-    while True:
-        if time.time() - t0 > max_wall_sec:
-            raise TimeoutError(f"Remote job {job_name} exceeded {max_wall_sec}s")
-        time.sleep(poll_sec)
-        ep = endpoints[ep_idx % len(endpoints)]
-        py_poll = (
-            "python3 -c \""
-            "import os; "
-            f"lp, dp, off = '{log_f}', '{done_f}', {sent_bytes}; "
-            "b = b''; "
-            "if os.path.isfile(lp):\n"
-            "    with open(lp, 'rb') as f:\n"
-            "        f.seek(off); b = f.read(524288)\n"
-            "print(f'__MT_OFF__={off + len(b)}'); "
-            "b and print(b.decode('utf-8', 'replace'), end='' if b.endswith(b'\\n') else '\\n'); "
-            "os.path.isfile(dp) and len(b) < 524288 and print('__MT_EXIT__=' + open(dp).read().strip())"
-            "\""
-        )
-        try:
-            chk = subprocess.run(
-                [*_mk_ssh(ep), py_poll],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=30,
-                creationflags=_NO_WIN,
-            )
-        except subprocess.TimeoutExpired:
-            chk = None
-
-        if chk is None or chk.returncode != 0:
-            net_errs += 1
-            ep_idx += 1
-            print(f"[SSH-POLL-RETRY {net_errs}/20] switching endpoint...", flush=True)
-            if net_errs >= 20:
-                raise RuntimeError(f"Mất kết nối SSH tới GPU qua 20 lần poll liên tiếp ({job_name})")
-            continue
-
-        net_errs = 0
-        exit_rc: int | None = None
-        for ln in chk.stdout.splitlines():
-            if ln.startswith("__MT_OFF__="):
-                val = ln.split("=", 1)[1].strip()
-                if val.isdigit():
-                    sent_bytes = int(val)
-                continue
-            if ln.startswith("__MT_EXIT__="):
-                val = ln.split("=", 1)[1].strip()
-                exit_rc = int(val) if val.lstrip("-").isdigit() else 1
-                continue
-            print("  ", ln, flush=True)
-
-        if exit_rc is not None:
-            if exit_rc != 0:
-                try:
-                    tail = _ssh_run(endpoints, f"tail -n 40 {log_f} 2>/dev/null || true", timeout=20, tries=2)
-                except Exception:
-                    tail = ""
-                raise RuntimeError(f"Remote job {job_name} exited rc={exit_rc}:\n{tail}")
-            return
 
 
 def _find_offers_3tier(max_dph: float) -> list[dict]:
@@ -398,10 +188,10 @@ def _find_offers_3tier(max_dph: float) -> list[dict]:
     return res[:5]
 
 
-def _create_instance(offer_id: int, cuda_max_good: float = 13.2, disk_gb: int = 60) -> int:
+def _create_instance(offer_id: int, cuda_max_good: float = 13.2, disk_gb: int = 60, docker_image: str = "") -> int:
     exe = str(VAST_EXE) if VAST_EXE.exists() else "vastai"
     key = get_vast_key()
-    image = "nvidia/cuda:13.2.1-cudnn-runtime-ubuntu24.04" if float(cuda_max_good or 0) >= 13.2 else "nvidia/cuda:12.4.1-cudnn-runtime-ubuntu22.04"
+    image = resolve_vast_docker_image(docker_image, cuda_max_good=cuda_max_good)
     out = subprocess.check_output(
         [
             exe, "--raw", "create", "instance", str(offer_id),
@@ -448,16 +238,20 @@ def _run_on_instance(
     _ssh_run(endpoints, sys_cmd, timeout=420, tries=3)
 
     py_cmd = (
-        "if python3 -c 'import torch, vieneu, librosa, soundfile, PIL; assert torch.cuda.is_available()' 2>/dev/null; then "
+        "if python3 -c 'import torch, vieneu, librosa, soundfile, PIL, PyNvVideoCodec; "
+        "v_nvc = tuple(int(x) for x in getattr(PyNvVideoCodec, \"__version__\", \"0.0\").split(\".\")[:2]); "
+        "assert torch.cuda.is_available() and v_nvc >= (3, 0)' 2>/dev/null; then "
         "  echo PY_PKGS_OK; "
         "else "
         "  PY_TAG=$(python3 -c 'import sys; print(f\"cp{sys.version_info.major}{sys.version_info.minor}\")') && "
         "  mkdir -p /tmp/wheels_cu124 && "
         "  (rclone copy gdrive:MT-Video/_models/wheels_cu124 /tmp/wheels_cu124 --include \"*${PY_TAG}*\" --include '*none-any*' --include '*abi3*' --include 'nvidia_*' --transfers 8 2>/dev/null || true) && "
+        "  rm -f /tmp/wheels_cu124/pynvvideocodec-2.*.whl && "
         "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 'torch>=2.10.0' torchvision torchaudio && "
-        "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 vieneu librosa soundfile pillow transformers huggingface_hub && "
+        "  (uv pip install --system --break-system-packages -q --no-index --find-links /tmp/wheels_cu124 'PyNvVideoCodec>=3.0.0' 2>/dev/null || true) && "
+        "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 vieneu librosa soundfile pillow transformers huggingface_hub 'PyNvVideoCodec>=3.0.0' && "
         "  rm -rf /tmp/wheels_cu124 && "
-        "  python3 -c 'import torch, vieneu, librosa, PIL; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__)'; "
+        "  python3 -c 'import torch, vieneu, librosa, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
         "fi && "
         "mkdir -p /root/.cache/huggingface/hub && "
         "(if [ -z \"$(ls -A /root/.cache/huggingface/hub 2>/dev/null)\" ]; then rclone copy gdrive:MT-Video/_models/VieNeu-TTS /root/.cache/huggingface/hub --transfers 8 2>/dev/null || true; fi)"
@@ -525,7 +319,8 @@ def _run_on_instance(
         f"--vi-voice '{args.vi_voice}' "
         f"--crop-y {int(args.crop_y)} "
         f"--crop-top-h {int(args.crop_top_h)} "
-        f"--workers {int(args.workers)}{clone_flag}{bgm_plan_flag}"
+        f"--workers {int(args.workers)} "
+        f"--render-backend '{args.render_backend}'{clone_flag}{bgm_plan_flag}"
     )
     print("[RUN-REVIEW] Rendering on Vast GPU (detached anti-drop SSH) ...", flush=True)
     _run_detached_with_live_log(endpoints, "review_render", run_cmd, poll_sec=12, max_wall_sec=3600)
@@ -559,6 +354,8 @@ def main() -> int:
     ap.add_argument("--crop-y", type=int, default=0)
     ap.add_argument("--crop-top-h", type=int, default=1800)
     ap.add_argument("--workers", type=int, default=0, help="So worker render song song (0=tu dong toi uu theo GPU/CPU)")
+    ap.add_argument("--render-backend", choices=["auto", "cuda_zerocopy", "ffmpeg"], default="auto")
+    ap.add_argument("--docker-image", default="", help="Ghi de VAST_DOCKER_IMAGE (mac dinh doc env VAST_DOCKER_IMAGE hoac fallback CUDA base)")
     ap.add_argument("--max-dph", type=float, default=0.20)
     ap.add_argument("--keep-gpu", action="store_true", help="Giu lai instance GPU & rclone/source_norm sau khi xong de chay tiep")
     ap.add_argument("--defer-pull", action="store_true", help="Bo qua keo Drive->Local dong bo khi --keep-gpu de batch runner tai song song")
@@ -628,13 +425,14 @@ def main() -> int:
         drive_pushed = False
         for idx, off in enumerate(offers, 1):
             oid = int(off["id"])
+            gname = str(off.get("gpu_name") or "Unknown GPU")
             cmax = float(off.get("cuda_max_good") or 13.2)
-            print(f"[TRY-OFFER {idx}/{len(offers)}] #{oid} {off.get('gpu_name')} (CUDA {cmax}, ${float(off.get('dph_total') or off.get('dph_base') or 0):.3f}/h, {off.get('geolocation')})", flush=True)
+            print(f"[TRY-OFFER {idx}/{len(offers)}] #{oid} {gname} (CUDA {cmax}, ${float(off.get('dph_total') or off.get('dph_base') or 0):.3f}/h, {off.get('geolocation')})", flush=True)
             inst_id = 0
             endpoints = []
             succeeded = False
             try:
-                inst_id = _create_instance(oid, cuda_max_good=cmax, disk_gb=60)
+                inst_id = _create_instance(oid, cuda_max_good=cmax, disk_gb=60, docker_image=args.docker_image)
                 endpoints = _wait_ssh_ready(inst_id, max_wait_s=260)
                 _run_on_instance(endpoints, args, keep_gpu=args.keep_gpu)
                 drive_pushed = True
@@ -642,6 +440,11 @@ def main() -> int:
             except Exception as exc:
                 last_exc = exc
                 print(f"[WARN-OFFER #{oid}] Failed: {exc}", flush=True)
+                err_txt = str(exc)
+                if is_bad_nvenc_error(err_txt):
+                    blacklist_offer(oid, gname, f"Fail NVENC (instance `{inst_id}`): {err_txt[:180]}")
+                elif not endpoints and is_ssh_boot_error(exc):
+                    blacklist_offer(oid, gname, f"SSH boot timeout/error (instance `{inst_id}`): {err_txt[:180]}")
             finally:
                 if not (args.keep_gpu and succeeded):
                     if endpoints:

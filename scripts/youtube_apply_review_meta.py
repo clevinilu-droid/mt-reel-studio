@@ -49,6 +49,9 @@ PART_SUFFIX_RE = re.compile(
     flags=re.IGNORECASE,
 )
 
+NEXT_PART_RE = re.compile(r"đón\s+xem(?:\s+tiếp)?\s+phần\s+\d+", flags=re.IGNORECASE)
+TRON_BO_RE = re.compile(r"\b(?:trọn\s+bộ|full\s+bộ)\b", flags=re.IGNORECASE)
+
 
 def _strip_part_suffix(title: str) -> str:
     return re.sub(r"\s+", " ", PART_SUFFIX_RE.sub("", (title or "").strip())).strip()
@@ -243,6 +246,14 @@ def cmd_apply(args: argparse.Namespace) -> int:
         return 4
     if "---" in description:
         print("[ERROR] Mô tả vẫn còn vạch phân cách '---'!", file=sys.stderr)
+        return 4
+    if NEXT_PART_RE.search(description) and (TRON_BO_RE.search(title) or TRON_BO_RE.search(description)):
+        print(
+            "[BLOCKED-CONTRADICTORY-TRON-BO] Mô tả có câu hẹn phần tiếp theo "
+            "('đón xem (tiếp) phần N') nhưng tiêu đề hoặc mô tả lại ghi 'Trọn bộ' / 'Full bộ'. "
+            "Hãy bỏ cụm 'Trọn bộ'/'Full bộ' (hoặc bỏ câu hẹn phần tiếp theo nếu thực sự hết phim)!",
+            file=sys.stderr,
+        )
         return 4
     qlen = _quoted_tags_len(tags)
     if qlen >= 500:
