@@ -109,6 +109,7 @@ class ReviewStartRequest(BaseModel):
     model: str = "gemini-pro-orchestrator"
     effort: str = "high"
     start_stage: str = "R1"
+    stop_after_stage: str = ""
 
 
 class StartRequest(BaseModel):
@@ -1418,6 +1419,9 @@ def _resolve_review_request_ctx(req: ReviewStartRequest, *, build_prompt: bool =
     out_name = raw_out_name or default_out
     mode_run = (req.mode_run or "agy").strip().lower()
     st_start = (req.start_stage or ("R3" if mode_run == "direct_gpu" else "R1")).strip().upper()
+    st_stop = (req.stop_after_stage or "").strip().upper()
+    if st_stop not in ("R1", "R2", "R3"):
+        st_stop = ""
     model_id = (req.model or "gemini-pro-orchestrator").strip()
     effort_val = (req.effort or "high").strip()
 
@@ -1442,6 +1446,7 @@ def _resolve_review_request_ctx(req: ReviewStartRequest, *, build_prompt: bool =
             keep_gpu=req.keep_gpu,
             auto_shutdown=req.auto_shutdown,
             start_stage=st_start,
+            stop_after_stage=st_stop,
             merge_all=merge_all,
             auto_crop_detect=True,
         )
@@ -1465,6 +1470,7 @@ def _resolve_review_request_ctx(req: ReviewStartRequest, *, build_prompt: bool =
         "out_name": out_name,
         "mode_run": mode_run,
         "st_start": st_start,
+        "stop_after_stage": st_stop,
         "model": model_id,
         "effort": effort_val,
         "prompt": prompt,
@@ -1484,6 +1490,7 @@ def preview_review_prompt(req: ReviewStartRequest) -> dict[str, Any]:
         "source_minutes": ctx["source_minutes"],
         "review_dir": ctx["rev_dir"],
         "output_name": ctx["out_name"],
+        "stop_after_stage": ctx["stop_after_stage"],
         "model": ctx["model"],
         "effort": ctx["effort"],
         "cli_preview": ctx["cli_preview"],
@@ -1565,4 +1572,4 @@ def start_review_pipeline(req: ReviewStartRequest) -> dict[str, Any]:
 
     t = threading.Thread(target=_worker_run, args=(cmd,), daemon=True)
     t.start()
-    return {"ok": True, "mode": "review", "run_mode": mode_run, "series": series, "output_dir": str(out_dir)}
+    return {"ok": True, "mode": "review", "run_mode": mode_run, "series": series, "output_dir": str(out_dir), "stop_after_stage": ctx["stop_after_stage"]}

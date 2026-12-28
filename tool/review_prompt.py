@@ -28,12 +28,16 @@ def build_review_prompt(
     keep_gpu: bool = False,
     auto_shutdown: bool = False,
     start_stage: str = "R1",
+    stop_after_stage: str = "",
     merge_all: bool = False,
     auto_crop_detect: bool = True,
 ) -> str:
     st_start = (start_stage or "R1").strip().upper()
     if st_start not in ("R1", "R2", "R3", "R4"):
         st_start = "R1"
+    st_stop = (stop_after_stage or "").strip().upper()
+    if st_stop not in ("R1", "R2", "R3"):
+        st_stop = ""
 
     parts_clean = (parts or "P1").strip() or "P1"
     parts_list = expand_parts_spec(parts_clean)
@@ -52,12 +56,16 @@ def build_review_prompt(
     dmode = (duration_mode or "auto").strip().lower()
     force_ratio = "1:4" if dmode == "ratio_1_4" else ("1:3" if dmode == "ratio_1_3" else "")
     calc = calc_review_target(source_minutes, force_ratio=force_ratio)
+    eff_target_words = int(calc["target_words"] or 0)
+    eff_target_segs = int(calc["target_segments"] or 0)
     if dmode == "test_5m":
         target_desc = "Chế độ Test nhanh 5 phút đầu (~5.0 phút · ~1,250–1,350 từ · ~55–62 câu đơn)"
+        eff_target_words, eff_target_segs = 1300, 58
     elif dmode == "custom" and float(custom_minutes or 0.0) > 0:
         target_min = round(float(custom_minutes), 1)
         target_words = int(round(target_min * 60.0 * 4.5 * 0.93))
         target_segs = max(1, int(round(target_words / 21.0)))
+        eff_target_words, eff_target_segs = target_words, target_segs
         target_desc = f"Chế độ Tùy chỉnh: {target_min} phút (~{target_words} từ · ~{target_segs} câu đơn)"
     elif force_ratio:
         if calc["source_minutes"] > 0:
@@ -101,6 +109,39 @@ def build_review_prompt(
         if st_start == "R1"
         else f"**BẮT ĐẦU TRỰC TIẾP TỪ `{st_start}` (BỎ QUA các chặng trước `{st_start}`).** In ngay `[STAGE:{st_start}]` khi bắt đầu."
     )
+    stop_stage_names = {"R1": "R2, R3, R4", "R2": "R3 (lồng tiếng TTS / render GPU), R4", "R3": "R4"}
+    stop_banner = ""
+    stop_bullet = ""
+    stop_tail_rule = ""
+    if st_stop:
+        stop_banner = (
+            f"\n- **KHÓA CỨNG ĐIỂM DỪNG (`stop_after_stage={st_stop}`):** CHỈ chạy đến hết **Chặng `{st_stop}`**. "
+            f"**TUYỆT ĐỐI KHÔNG** chạy các chặng sau: `{stop_stage_names[st_stop]}`! "
+            f"Sau khi hoàn tất `{st_stop}`, đồng bộ file nhẹ lên Google Drive, xác nhận `vast_guard.list_instances() == []`, "
+            f"in báo cáo tóm tắt số liệu thực tế + `[STAGE:DONE]` rồi **DỪNG NGAY** chờ chủ kênh duyệt."
+        )
+        stop_bullet = f"- **Điểm dừng cứng:** `stop_after_stage={st_stop}` (CHỈ chạy đến hết `{st_stop}`, CẤM chạy `{stop_stage_names[st_stop]}`)."
+        stop_tail_rule = (
+            f"\n\n### DỪNG CỨNG SAU `{st_stop}` (`stop_after_stage={st_stop}`)\n"
+            f"- Sau khi hoàn tất toàn bộ yêu cầu của **Chặng `{st_stop}`** "
+            f"(với `R2`: đã xuất `review_script.json` + `bgm_plan.json` + pass `--dry-run-hud` + báo rõ tổng số từ, tổng số câu/segment, thời lượng ước tính), "
+            f"đồng bộ các file nhẹ (`review_script.json`, `bgm_plan.json`, `clean_overlay_preview.png`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, `zh_hardsub_raw.srt`) lên `gdrive:MT-Video/projects/{series_name}/`.\n"
+            f"- Kiểm tra bắt buộc `vast_guard.list_instances() == []` (`0` GPU đang chạy).\n"
+            f"- **TUYỆT ĐỐI KHÔNG** thuê GPU cho `R3`, **KHÔNG** chạy TTS/lồng tiếng/render, **KHÔNG** chạy `R4` SEO/gộp file.\n"
+            f"- In `[STAGE:DONE]` và dừng ngay chờ chủ kênh xem kịch bản duyệt sang `R3`."
+        )
+
+    long_r2_chunk_note = ""
+    if eff_target_segs >= 450:
+        n_chunks = 4 if eff_target_segs >= 800 else 3
+        per_chunk = int(round(eff_target_segs / n_chunks))
+        long_r2_chunk_note = (
+            f"\n   - **Kịch bản dài (`~{eff_target_segs}` câu / `~{eff_target_words}` từ) — BẮT BUỘC chia khối viết nối tiếp (`{n_chunks}` phần):**\n"
+            f"     - Chia mốc thời gian của `zh_hardsub_raw.srt` thành `{n_chunks}` đoạn tuần tự cân đều (mỗi đoạn `~{per_chunk}` câu đơn, ghi ra `{out_dir_rel}/_chunks/part_a.json .. part_{chr(96 + n_chunks)}.json`).\n"
+            f"     - `part_a` mở đầu bằng Siêu Hook `20–30s` (nếu là `P1`) hoặc câu dẫn chuyển mượt nối tiếp cuối phần trước (nếu là `P2+`). Các đoạn tiếp theo nối mạch liền lạc, **TUYỆT ĐỐI không chồng lấn timestamp shot** ở ranh giới giữa các đoạn.\n"
+            f"     - Có thể gọi song song `2–3` subagent `self` (`Model=\"inherit\"`) viết riêng từng `part_*.json` (mỗi subagent chỉ ghi file chunk của mình) rồi gộp tuần tự thành `{out_dir_rel}/review_script.json` đạt **`90%–105%` mục tiêu `~{eff_target_words}` từ**.\n"
+            f"     - Sau khi gộp xong, rà lại đồng bộ tên nhân vật/xưng hô, dọn hoặc giữ gọn `_chunks/` và chạy `--dry-run-hud` trên bản gộp `{out_dir_rel}/review_script.json`."
+        )
 
     survey_step0_block = f"""BƯỚC 0 — TỰ ĐỘNG KHẢO SÁT FOLDER GỐC & CHỐT CẤU HÌNH TỐI ƯU (`0đ` GPU — CHẠY NGAY KHI NHẬN LỆNH):
 1. **Ánh xạ & kiểm tra hiện trạng (Resume-safe):**
@@ -166,7 +207,7 @@ Hãy tự động chạy **CUỐN CHIẾU 4 LÀN SONG SONG** cho nhiều phần 
 - **Chỉ tiêu thời lượng:** {target_desc}
 - **Khung hình:** `crop_y={crop_y}, crop_top_h={crop_top_h}` ({crop_box_desc}, `SAR 1:1`, `DAR 16:9`, giữ nguyên chữ Trung sắc nét, watermark `MT REVIEW` 15% trượt liên tục){crop_auto_note}
 - **Giọng đọc:** {f'Voice Clone `{clone_ref_wav}`' if clone_ref_wav.strip() else f'Preset `{vi_voice}` (VieNeu-TTS v3 Turbo 1.00x)'}
-- **Điểm bắt đầu:** {start_block}
+- **Điểm bắt đầu:** {start_block}{stop_banner}
 - **Sau khi xong:** {shutdown_block}
 - **Khóa cứng `[BLOCKED-UPLOAD-ONLY]`:** Tuyệt đối KHÔNG gọi API để upload video; chỉ xuất thành phẩm + SEO lên local & Drive.
 
@@ -220,7 +261,7 @@ QUY TRÌNH CUỐN CHIẾU 4 LÀN SONG SONG (`[STAGE:R1]` → `[STAGE:R2]` → `[
      - **Bắt buộc khảo sát Hot Search & Từ khóa riêng trước khi viết SEO (`seo_survey.json`):** Chạy `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py survey --queries "<3-6 cụm tên phim Việt/Hán + vũ khí/tình tiết cốt lõi + ngách>" --out "{out_dir_rel if merge_all else f'projects/{series_name}'}/seo_survey.json"` để quét YouTube Autocomplete VN + Top đối thủ nổ view/ngày + toàn bộ tiêu đề cũ trên kênh. Dựa vào đó đặt **Tiêu đề riêng không trùng video trước / không chép nguyên tiêu đề top 1 đối thủ** và **bộ Tags riêng bám sát từ khóa thật của phim**, rồi mới xuất `{out_dir_rel if merge_all else f'projects/{series_name}'}/youtube_review_vi.txt` (mô tả súc tích **TUYỆT ĐỐI không dùng icon/emoji**, bỏ chữ `AI` khỏi `Review Phim AI` — chỉ dùng `Review Phim` / `#ReviewPhim`, kèm đủ mốc thời gian từng phần từ `chapters.txt` nếu đã gộp, thêm credit Kevin MacLeod CC BY 4.0 nếu có dùng `Morning`/`Heartbreaking`). **Thumbnail do chủ kênh tự làm & tải lên** (tuyệt đối không tự tạo hay ghi đè thumbnail; khi chủ kênh yêu cầu điền qua API sau khi tự upload video, chỉ dùng `scripts/youtube_apply_review_meta.py apply --video-id <ID> --seo-file "<file>"` để bảo toàn `publishAt` và Thumbnail).
      - Đồng bộ `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, `youtube_review_vi.txt` lên `gdrive:MT-Video/projects/{series_name}/`.
      - Chạy kiểm tra cuối cùng bắt buộc `vast_guard.list_instances() == []` (trừ khi user yêu cầu giữ GPU).
-   - In `[STAGE:DONE]` và tóm tắt đường dẫn từng phần lẻ + file gộp Full (nếu bật gộp).
+   - In `[STAGE:DONE]` và tóm tắt đường dẫn từng phần lẻ + file gộp Full (nếu bật gộp).{stop_tail_rule}
 """.strip()
 
     return f"""Bạn là Tổng đạo diễn & sản xuất video **Review Phim AI cho kênh MT Review (UC5MJ--587cNVpTbcAf0ykLw)** tại `D:\\MT-Box\\MT-Video`.
@@ -232,12 +273,12 @@ Hãy tự động thực hiện trọn quy trình Review (KHÔNG hỏi lại ng�
 - **Chỉ tiêu thời lượng:** {target_desc}
 - **Khung hình:** `crop_y={crop_y}, crop_top_h={crop_top_h}` ({crop_box_desc}, `SAR 1:1`, `DAR 16:9`, giữ nguyên chữ Trung sắc nét, watermark `MT REVIEW` 15% trượt liên tục){crop_auto_note}
 - **Giọng đọc:** {f'Voice Clone `{clone_ref_wav}`' if clone_ref_wav.strip() else f'Preset `{vi_voice}` (VieNeu-TTS v3 Turbo 1.00x)'}
-- **Điểm bắt đầu:** {start_block}
+- **Điểm bắt đầu:** {start_block}{stop_banner}
 - **Sau khi xong:** {shutdown_block}
 - **Khóa cứng `[BLOCKED-UPLOAD-ONLY]`:** Tuyệt đối KHÔNG gọi API để upload video; chỉ xuất video/SEO lên local + Drive để người dùng tự đăng trên YouTube Studio.
 
 QUY TẮC BẮT BUỘC KHI CHẠY:
-- Luôn in rõ mốc `[STAGE:R1]`, `[STAGE:R2]`, `[STAGE:R3]`, `[STAGE:R4]`, `[STAGE:DONE]` để giao diện web theo dõi chính xác.
+{stop_bullet + chr(10) if stop_bullet else ""}- Luôn in rõ mốc `[STAGE:R1]`, `[STAGE:R2]`, `[STAGE:R3]`, `[STAGE:R4]`, `[STAGE:DONE]` để giao diện web theo dõi chính xác.
 - Tuyệt đối tuân thủ quy tắc tỷ lệ thời lượng (trừ khi user ép tỷ lệ hoặc chọn Test 5m / Tùy chỉnh):
   - Tổng phim gốc **dưới 3 tiếng (`< 180 phút`)** → tỷ lệ Review **`1:3`**.
   - Tổng phim gốc **từ 3 tiếng trở lên (`>= 180 phút`)** → tỷ lệ Review **`1:4`**.
@@ -258,10 +299,10 @@ CHI TIẾT 4 CHẶNG:
    - **Nếu đang sửa/chạy lẻ 1 phần `{parts_clean}` thuộc bộ nhiều phần (từ `P2` trở lên hoặc `projects/{series_name}/` đã có sẵn `REVIEW_P*` khác):**
      - Bắt buộc đọc `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json` và phần cuối `review_script.json` của phần liền trước (nếu có) để nối tiếp mạch truyện mượt mà bằng 1 câu dẫn chuyển phần, đồng bộ 100% cách xưng hô, KHÔNG chào đầu như tập 1.
      - Xuất thành phẩm RIÊNG vào `{out_dir_rel}/{out_mp4_name}` và **TUYỆT ĐỐI KHÔNG tự ghi đè `REVIEW_FULL_*`** (sau khi xong, người dùng chỉ cần bấm `🎬 Gộp Review Full (Bước cuối)` trên giao diện để gộp lại lossless trong ~15s).
-   - Đọc toàn bộ thoại `vi.srt` / `zh_hardsub_raw.srt` và đối chiếu `grids/grid_*.jpg` để viết `{out_dir_rel}/review_script.json` đúng chuẩn v3 (nếu là `P1` mở đầu bằng Hook 20–30s cháy nhất, kể liền mạch không nhắc Hồi 1/2/3, khớp 1:1 timestamp, câu đơn 14–25 từ, `<= 27` từ / `135` ký tự, 0 dấu ngắt giữa câu). Có thể xuất thêm `{out_dir_rel}/bgm_plan.json` nếu muốn cố định lộ trình nhạc.
+   - Đọc toàn bộ thoại `vi.srt` / `zh_hardsub_raw.srt` và đối chiếu `grids/grid_*.jpg` để viết `{out_dir_rel}/review_script.json` đúng chuẩn v3 (nếu là `P1` mở đầu bằng Hook 20–30s cháy nhất, kể liền mạch không nhắc Hồi 1/2/3, khớp 1:1 timestamp, câu đơn 14–25 từ, `<= 27` từ / `135` ký tự, 0 dấu ngắt giữa câu). Có thể xuất thêm `{out_dir_rel}/bgm_plan.json` nếu muốn cố định lộ trình nhạc.{long_r2_chunk_note}
    - Chạy kiểm định khô bắt buộc:
      `.venv\\Scripts\\python.exe scripts\\render_review_video.py --script-json {out_dir_rel}/review_script.json --watermark branding/MT_Review_Watermark.png --crop-y {crop_y} --crop-top-h {crop_top_h} --out-dir {out_dir_rel} --dry-run-hud`
-   - Xác nhận `short_coverage_segs == []`, `meta_act_ref_segs == []`, `dense_shot_chains == []` và thời lượng ước tính khớp mục tiêu.
+   - Xác nhận `short_coverage_segs == []`, `meta_act_ref_segs == []`, `dense_shot_chains == []` và thời lượng ước tính khớp mục tiêu.{stop_tail_rule if st_stop == "R2" else ""}
 
 3. **`[STAGE:R3]` — Thuê GPU Vast.ai (`<= ${max_dph:.2f}/h`) & Render chuẩn (`1920x1080`):**
    - Chạy `scripts/run_review_gpu.py` (`NotificationTimeoutSeconds=600`, kèm `--bgm-plan-json {out_dir_rel}/bgm_plan.json` nếu file tồn tại):
