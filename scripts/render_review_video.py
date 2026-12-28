@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
 import json
 import math
 import os
@@ -21,6 +23,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
+import zlib
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -392,6 +398,485 @@ def synthesize_review_voice(
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return clips, paired_next_ids
+
+
+# ---------------------------------------------------------------------------
+# Gemini 3.8 Flash TTS Engine (3-Voice Auto-Rotation + Multi-Key Pool + DP Split)
+# ---------------------------------------------------------------------------
+GEMINI_ROTATION_VOICES: tuple[str, ...] = ("Sulafat", "Despina", "Aoede")
+GEMINI_VOICE_ALIASES: dict[str, str] = {
+    "1": "Sulafat",
+    "2": "Despina",
+    "3": "Aoede",
+    "4": "Kore",
+    "sulafat": "Sulafat",
+    "despina": "Despina",
+    "aoede": "Aoede",
+    "kore": "Kore",
+    "zephyr": "Zephyr",
+    "leda": "Leda",
+    "callirrhoe": "Callirrhoe",
+    "erinome": "Erinome",
+    "vindemiatrix": "Vindemiatrix",
+}
+GEMINI_TTS_DEFAULT_MODEL = "gemini-3.8-flash-tts"
+
+
+def resolve_gemini_rotation_voice(
+    gemini_voice: str,
+    script_path: Path | None = None,
+    out_name: str = "",
+) -> str:
+    """Chốt giọng Gemini 3.8 TTS: `auto` tự luân phiên 3 giọng nữ (Sulafat -> Despina -> Aoede)."""
+    raw = str(gemini_voice or "auto").strip()
+    low = raw.lower()
+    if low and low != "auto":
+        return GEMINI_VOICE_ALIASES.get(low, raw[:1].upper() + raw[1:])
+
+    series_name = ""
+    part_num = 1
+    if script_path is not None:
+        parent_name = script_path.parent.name
+        m_p = re.search(r"P(\d+)", parent_name, flags=re.IGNORECASE)
+        if m_p:
+            part_num = int(m_p.group(1))
+        if parent_name.upper().startswith("REVIEW_") and script_path.parent.parent is not None:
+            series_name = script_path.parent.parent.name
+        else:
+            series_name = parent_name
+    if not series_name and out_name:
+        series_name = out_name
+        m_p = re.search(r"P(\d+)", out_name, flags=re.IGNORECASE)
+        if m_p:
+            part_num = int(m_p.group(1))
+
+    m_idx = re.search(r"K\d+_(\d+)(?:_|$)", series_name, flags=re.IGNORECASE)
+    if m_idx:
+        series_seed = int(m_idx.group(1))
+    else:
+        series_seed = zlib.crc32(series_name.encode("utf-8"))
+
+    v_idx = (series_seed + max(1, part_num) - 1) % len(GEMINI_ROTATION_VOICES)
+    return GEMINI_ROTATION_VOICES[v_idx]
+
+
+def _load_gemini_api_keys(env_file: Path | None = None) -> list[str]:
+    """Đọc toàn bộ GEMINI_API_KEY* từ env & `.env`, loại trùng, tuyệt đối KHÔNG log key."""
+    candidates: list[str] = []
+    # Ưu tiên biến đánh số theo thứ tự để ổn định
+    env_items = sorted(
+        ((k, v) for k, v in os.environ.items() if k.upper().startswith("GEMINI_API_KEY") and v.strip()),
+        key=lambda kv: kv[0],
+    )
+    for _k, v in env_items:
+        for tok in re.split(r"[,;\s]+", v.strip().strip('"').strip("'")):
+            if tok:
+                candidates.append(tok)
+
+    eff_env = env_file if env_file is not None else (Path(__file__).resolve().parent.parent / ".env")
+    if eff_env.is_file():
+        file_items: list[tuple[str, str]] = []
+        for ln in eff_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#") or "=" not in s:
+                continue
+            k, v = s.split("=", 1)
+            if k.strip().upper().startswith("GEMINI_API_KEY"):
+                file_items.append((k.strip(), v.strip().strip('"').strip("'")))
+        for _k, v in file_items:
+            for tok in re.split(r"[,;\s]+", v):
+                if tok:
+                    candidates.append(tok)
+
+    unique: list[str] = []
+    seen: set[str] = set()
+    for kv in candidates:
+        if len(kv) >= 20 and kv not in seen:
+            seen.add(kv)
+            unique.append(kv)
+    return unique
+
+
+def _style_for_review_segment(seg: dict[str, Any]) -> str:
+    """Sinh chỉ đạo cảm xúc speechMetadata.style tự nhiên theo tâm trạng/loại câu review."""
+    kind = str(seg.get("kind") or "narration").strip().lower()
+    mood = str(seg.get("mood") or "chill").strip().lower()
+    txt = str(seg.get("text_vi") or "").strip()
+    if kind == "highlight_quote":
+        if "!" in txt:
+            return "Giọng nữ miền Bắc đanh thép, dứt khoát, kịch tính cao trào khi nhân vật phản đòn"
+        if "?" in txt:
+            return "Giọng nữ miền Bắc sắc sảo, nhấn nhá câu hỏi đầy cảm xúc như thoại phim"
+        return "Giọng nữ miền Bắc tự nhiên, truyền cảm, nhấn đúng trọng tâm lời thoại nhân vật"
+    if mood in ("comedy", "fun"):
+        return "Giọng nữ miền Bắc hóm hỉnh, mỉa mai nhẹ, sắc sảo kiểu bình luận review phim cuốn hút"
+    if mood in ("tension", "action"):
+        return "Giọng nữ miền Bắc kịch tính, dồn dập vừa phải, giữ căng thẳng hấp dẫn cho review phim"
+    if mood == "emotional":
+        return "Giọng nữ miền Bắc dịu dàng, ấm áp, sâu lắng xúc động khi kể cảnh tình cảm"
+    if mood in ("epic", "epic_modern"):
+        return "Giọng nữ miền Bắc hào sảng, chắc nhịp, giàu năng lượng ở trường đoạn lật kèo cao trào"
+    if mood in ("oriental", "oriental_calm"):
+        return "Giọng nữ miền Bắc truyền cảm, thanh lịch, giàu chất kể chuyện phim cổ trang"
+    return "Giọng nữ miền Bắc ấm áp, tự nhiên, rõ chữ, cuốn hút kiểu người kể chuyện review phim"
+
+
+def _split_gemini_batch_waveform(
+    arr_48k: np.ndarray,
+    texts: list[str],
+    sr: int = TARGET_SR,
+) -> list[np.ndarray] | None:
+    """Tách waveform 1 cụm N câu Gemini 3.8 TTS thành đúng N clip bằng Quy hoạch động trên thung lũng lặng."""
+    n = len(texts)
+    if n == 0:
+        return []
+    if n == 1:
+        return [trim_silence(arr_48k, top_db=40.0, pad_ms=35.0, sr=sr)]
+
+    trimmed = trim_silence(arr_48k, top_db=42.0, pad_ms=40.0, sr=sr)
+    total_len = len(trimmed)
+    if total_len < int(n * 0.45 * sr):
+        return None
+
+    win = int(0.020 * sr)
+    hop = int(0.010 * sr)
+    if total_len <= win + hop:
+        return None
+
+    # Tính RMS mỗi 10ms bằng prefix sum (nhanh, 0 phụ thuộc ngoài numpy)
+    sq = trimmed.astype(np.float64) ** 2
+    cs = np.concatenate(([0.0], np.cumsum(sq)))
+    starts = np.arange(0, total_len - win + 1, hop)
+    rms = np.sqrt(np.maximum(0.0, (cs[starts + win] - cs[starts]) / float(win)))
+    if len(rms) < 10:
+        return None
+
+    pos_rms = rms[rms > 1e-4]
+    if len(pos_rms) == 0:
+        return None
+    active_rms = float(np.percentile(pos_rms, 75))
+    if active_rms < 1e-4:
+        return None
+
+    # Thử dần ngưỡng lặng (-32 dB -> -20 dB so với RMS giọng nói) để gom đủ thung lũng rõ ràng
+    valleys: list[tuple[int, float, float]] = []  # (center_sample, width_s, min_rms_norm)
+    for thr_db in (-32.0, -28.0, -25.0, -22.0, -19.0):
+        thr = active_rms * (10.0 ** (thr_db / 20.0))
+        quiet = rms < thr
+        min_frames = 8 if thr_db <= -22.0 else 6  # >= 80ms (hoặc 60ms ở nấc nới lỏng)
+        cands: list[tuple[int, float, float]] = []
+        i = 0
+        L = len(quiet)
+        while i < L:
+            if not quiet[i]:
+                i += 1
+                continue
+            j = i
+            while j < L and quiet[j]:
+                j += 1
+            # Bỏ thung lũng sát mép đầu/cuối 0.35s
+            center_f = (i + j) // 2
+            center_s = center_f * hop + win // 2
+            if (j - i) >= min_frames and int(0.35 * sr) <= center_s <= total_len - int(0.35 * sr):
+                min_r = float(np.min(rms[i:j])) / active_rms
+                width_s = (j - i) * hop / float(sr)
+                cands.append((center_s, width_s, min_r))
+            i = j
+        if len(cands) >= n - 1:
+            valleys = cands
+            break
+
+    if len(valleys) < n - 1:
+        return None
+
+    # Giữ tối đa 90 thung lũng rộng/sâu nhất (giữ thứ tự thời gian) để DP chạy < 1ms
+    if len(valleys) > 90:
+        ranked = sorted(enumerate(valleys), key=lambda x: -(x[1][1] - 0.6 * x[1][2]))[:90]
+        valleys = [valleys[idx] for idx in sorted(r[0] for r in ranked)]
+
+    words_list = [max(1, len(str(t).split())) for t in texts]
+    # Bỏ qua dấu thẻ <...> khi tính trọng số độ dài
+    weights = []
+    for t in texts:
+        clean_t = re.sub(r"<[^>]+>", " ", str(t))
+        wc = max(1, len(clean_t.split()))
+        # Dấu phẩy/dấu chấm nội bộ cũng tốn thêm thời gian hơi thở nhỏ
+        punct_bonus = 0.6 * len(re.findall(r"[,!?.;]", clean_t))
+        weights.append(float(wc) + 0.5 + punct_bonus)
+    cum_w = np.cumsum(weights)
+    exp_fracs = (cum_w / cum_w[-1]).tolist()  # độ dài n, phần tử cuối = 1.0
+
+    # DP chọn n-1 vị trí cắt v[0] < v[1] < ... < v[n-2]
+    m = len(valleys)
+    pts = [0] + [v[0] for v in valleys] + [total_len]
+    INF = 1e18
+    dp = [[INF] * (m + 1) for _ in range(n)]
+    prv = [[-1] * (m + 1) for _ in range(n)]
+    dp[0][0] = 0.0
+
+    def _seg_cost(k_seg: int, p_a: int, p_b: int) -> float:
+        dur_s = (p_b - p_a) / float(sr)
+        if dur_s < 0.42:
+            return INF
+        wc = words_list[k_seg]
+        wps = wc / dur_s
+        # Giới hạn tốc độ nói hợp lý (tiếng Việt 1.7..8.2 âm tiết/s, lỏng hơn với câu rất ngắn <=4 từ)
+        lo_wps = 1.1 if wc <= 4 else 1.7
+        hi_wps = 9.5 if wc <= 4 else 8.2
+        if wps < lo_wps or wps > hi_wps:
+            return INF
+        actual_frac = p_b / float(total_len)
+        return 6.5 * ((actual_frac - exp_fracs[k_seg]) ** 2)
+
+    # k_seg = 0 .. n-2 kết thúc tại thung lũng j_idx (1..m)
+    for k_seg in range(n - 1):
+        for j_v in range(k_seg + 1, m - (n - 2 - k_seg) + 1):
+            w_s, min_r = valleys[j_v - 1][1], valleys[j_v - 1][2]
+            v_bonus = -0.35 * min(w_s, 0.90) + 1.20 * min_r
+            best_c = INF
+            best_p = -1
+            for i_prev in range(k_seg, j_v):
+                if dp[k_seg][i_prev] >= INF * 0.5:
+                    continue
+                sc = _seg_cost(k_seg, pts[i_prev], pts[j_v])
+                if sc >= INF * 0.5:
+                    continue
+                cand_c = dp[k_seg][i_prev] + sc + v_bonus
+                if cand_c < best_c:
+                    best_c = cand_c
+                    best_p = i_prev
+            dp[k_seg + 1][j_v] = best_c
+            prv[k_seg + 1][j_v] = best_p
+
+    # Bước cuối: k_seg = n-1 kết thúc tại total_len
+    best_final = INF
+    best_last = -1
+    for j_v in range(n - 1, m + 1):
+        if dp[n - 1][j_v] >= INF * 0.5:
+            continue
+        sc = _seg_cost(n - 1, pts[j_v], total_len)
+        if sc >= INF * 0.5:
+            continue
+        cand_c = dp[n - 1][j_v] + sc
+        if cand_c < best_final:
+            best_final = cand_c
+            best_last = j_v
+
+    if best_last < 0:
+        return None
+
+    chosen_vs = []
+    cur = best_last
+    for k_seg in range(n - 1, 0, -1):
+        chosen_vs.append(cur)
+        cur = prv[k_seg][cur]
+    chosen_vs.reverse()
+
+    cuts_samples = [0] + [valleys[j_v - 1][0] for j_v in chosen_vs] + [total_len]
+    out_clips: list[np.ndarray] = []
+    for k_seg in range(n):
+        sl = trimmed[cuts_samples[k_seg] : cuts_samples[k_seg + 1]]
+        sl = trim_silence(sl, top_db=40.0, pad_ms=35.0, sr=sr)
+        if len(sl) < int(0.30 * sr):
+            return None
+        out_clips.append(sl.astype(np.float32))
+    return out_clips
+
+
+def synthesize_review_voice_gemini(
+    segments: list[dict[str, Any]],
+    gemini_voice: str = "auto",
+    gemini_model: str = GEMINI_TTS_DEFAULT_MODEL,
+    cache_dir: Path | None = None,
+    batch_segs: int = 12,
+    env_file: Path | None = None,
+    script_path: Path | None = None,
+    out_name: str = "",
+) -> tuple[dict[int, np.ndarray], set[int], str]:
+    """Tổng hợp giọng Gemini 3.8 Flash TTS local (0đ GPU, đa key xoay vòng, cache từng câu, tự chia đôi khi lệch)."""
+    import librosa
+
+    chosen_voice = resolve_gemini_rotation_voice(gemini_voice, script_path=script_path, out_name=out_name)
+    keys = _load_gemini_api_keys(env_file=env_file)
+    if not keys:
+        raise RuntimeError("Không tìm thấy GEMINI_API_KEY* nào trong biến môi trường hoặc file .env!")
+
+    eff_cache = cache_dir if cache_dir is not None else (Path(tempfile.gettempdir()) / "mt_gemini_tts_cache")
+    eff_cache.mkdir(parents=True, exist_ok=True)
+    print(f"[GEMINI-TTS] Model={gemini_model} | Voice={chosen_voice} (req={gemini_voice}) | Keys={len(keys)} (redacted) | Batch={batch_segs}", flush=True)
+
+    def _cache_file(seg: dict[str, Any]) -> Path:
+        sid = int(seg["id"])
+        norm_t = normalize_tts_vi(str(seg["text_vi"]))
+        h = hashlib.sha1(norm_t.encode("utf-8")).hexdigest()[:10]
+        return eff_cache / f"seg_{sid:04d}_{chosen_voice}_{h}.npy"
+
+    def _norm_clip(arr: np.ndarray) -> np.ndarray:
+        a = trim_silence(arr.astype(np.float32), top_db=40.0, pad_ms=35.0, sr=TARGET_SR)
+        act = a[np.abs(a) > 0.015]
+        if len(act) > 0:
+            rms_v = float(np.sqrt(np.mean(act.astype(np.float64) ** 2)))
+            if rms_v > 1e-5:
+                gain = float(np.clip(0.135 / rms_v, 0.50, 2.40))
+                a = soft_limit(a * gain, knee=0.80, ceil=0.95)
+        return a.astype(np.float32)
+
+    clips: dict[int, np.ndarray] = {}
+    missing: list[dict[str, Any]] = []
+    for seg in segments:
+        cf = _cache_file(seg)
+        if cf.is_file() and cf.stat().st_size > 1000:
+            clips[int(seg["id"])] = np.load(str(cf)).astype(np.float32)
+        else:
+            missing.append(seg)
+
+    print(f"[GEMINI-TTS] Cache hit: {len(clips)}/{len(segments)} segs | Need synthesis: {len(missing)} segs", flush=True)
+    if not missing:
+        return clips, set(), chosen_voice
+
+    last_req_ts: dict[int, float] = {}
+    dead_keys: set[int] = set()
+    rr_idx = 0
+    total_reqs = 0
+    t0 = time.time()
+
+    def _pick_key_and_wait() -> int:
+        nonlocal rr_idx
+        while True:
+            live = [i for i in range(len(keys)) if i not in dead_keys]
+            if not live:
+                raise RuntimeError(
+                    f"Hết sạch quota tất cả {len(keys)} Gemini API keys (đã hoàn tất {len(clips)}/{len(segments)} câu và lưu cache an toàn tại {eff_cache})."
+                )
+            # Chọn key có thời điểm dùng cũ nhất để tối đa tốc độ không đụng 3 RPM
+            best_ki = min(live, key=lambda i: last_req_ts.get(i, 0.0))
+            wait_s = 20.5 - (time.time() - last_req_ts.get(best_ki, 0.0))
+            if wait_s > 0:
+                time.sleep(min(wait_s, 21.0))
+            rr_idx += 1
+            return best_ki
+
+    def _call_batch_api(grp: list[dict[str, Any]]) -> np.ndarray:
+        nonlocal total_reqs
+        parts_payload = []
+        for idx_p, seg in enumerate(grp):
+            norm_t = normalize_tts_vi(str(seg["text_vi"]))
+            prefix = " <long pause> " if idx_p > 0 else ""
+            parts_payload.append({
+                "text": f"{prefix}{norm_t}",
+                "speechMetadata": {"style": _style_for_review_segment(seg)},
+            })
+        payload = {
+            "contents": [{"role": "user", "parts": parts_payload}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": chosen_voice}}},
+            },
+        }
+        payload_bytes = json.dumps(payload).encode("utf-8")
+
+        rate_retries = 0
+        while True:
+            ki = _pick_key_and_wait()
+            api_key = keys[ki]
+            last_req_ts[ki] = time.time()
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={api_key}"
+            req = urllib.request.Request(
+                url,
+                data=payload_bytes,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=180) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                total_reqs += 1
+                cand_parts = res["candidates"][0]["content"]["parts"]
+                audio_part = next(p for p in cand_parts if "inlineData" in p)
+                mime = str(audio_part["inlineData"].get("mimeType") or "")
+                raw = base64.b64decode(audio_part["inlineData"]["data"])
+                with tempfile.TemporaryDirectory() as td:
+                    raw_p = Path(td) / "in.bin"
+                    wav_p = Path(td) / "out.wav"
+                    raw_p.write_bytes(raw)
+                    if raw[:4] == b"RIFF" or "wav" in mime.lower():
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_p), "-ar", str(TARGET_SR), "-ac", "1", "-c:a", "pcm_s16le", str(wav_p)]
+                    else:
+                        m_rate = re.search(r"rate=(\d+)", mime)
+                        in_sr = int(m_rate.group(1)) if m_rate else 24000
+                        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(in_sr), "-ac", "1", "-i", str(raw_p), "-ar", str(TARGET_SR), "-ac", "1", "-c:a", "pcm_s16le", str(wav_p)]
+                    subprocess.run(cmd, check=True, creationflags=_NO_WIN)
+                    wav_arr, _ = librosa.load(str(wav_p), sr=TARGET_SR, mono=True)
+                return wav_arr.astype(np.float32)
+            except urllib.error.HTTPError as e:
+                body = e.read().decode("utf-8", errors="replace")
+                for kv in keys:
+                    body = body.replace(kv, "[REDACTED]")
+                if e.code == 429:
+                    low_b = body.lower()
+                    if "perday" in low_b or "per_day" in low_b or "daily" in low_b or "rpd" in low_b:
+                        print(f"  [GEMINI-KEY-EXHAUSTED] key_idx={ki} hit daily quota; disabling key for this run.", flush=True)
+                        dead_keys.add(ki)
+                        continue
+                    rate_retries += 1
+                    if rate_retries >= max(3, len(keys)):
+                        dead_keys.add(ki)
+                        rate_retries = 0
+                    time.sleep(3.0)
+                    continue
+                if e.code in (401, 403):
+                    print(f"  [GEMINI-KEY-INVALID] key_idx={ki} HTTP {e.code}; disabling key.", flush=True)
+                    dead_keys.add(ki)
+                    continue
+                if e.code in (500, 502, 503, 504):
+                    rate_retries += 1
+                    if rate_retries > 6:
+                        raise RuntimeError(f"Gemini TTS HTTP {e.code} persisted: {body[:300]}")
+                    time.sleep(min(15.0, 2.5 * rate_retries))
+                    continue
+                raise RuntimeError(f"Gemini TTS HTTP {e.code} on key_idx={ki}: {body[:400]}")
+            except Exception as exc:
+                msg = str(exc)
+                for kv in keys:
+                    msg = msg.replace(kv, "[REDACTED]")
+                rate_retries += 1
+                if rate_retries > 4:
+                    raise RuntimeError(f"Gemini TTS error persisted: {msg[:300]}")
+                time.sleep(3.0)
+
+    def _synth_group_recursive(grp: list[dict[str, Any]], depth: int = 0) -> None:
+        arr = _call_batch_api(grp)
+        norm_texts = [normalize_tts_vi(str(s["text_vi"])) for s in grp]
+        sub_clips = _split_gemini_batch_waveform(arr, norm_texts, sr=TARGET_SR)
+        if sub_clips is None or len(sub_clips) != len(grp):
+            if len(grp) <= 1:
+                sub_clips = [trim_silence(arr, top_db=40.0, pad_ms=35.0, sr=TARGET_SR)]
+            else:
+                mid = len(grp) // 2
+                print(
+                    f"  [GEMINI-BISECT] depth={depth} split {len(grp)} segs (#{grp[0]['id']}..#{grp[-1]['id']}) -> {mid} + {len(grp)-mid}",
+                    flush=True,
+                )
+                _synth_group_recursive(grp[:mid], depth + 1)
+                _synth_group_recursive(grp[mid:], depth + 1)
+                return
+        for seg, sc in zip(grp, sub_clips):
+            nc = _norm_clip(sc)
+            cf = _cache_file(seg)
+            np.save(str(cf), nc)
+            clips[int(seg["id"])] = nc
+
+    bs = max(1, min(20, int(batch_segs)))
+    batches = [missing[i : i + bs] for i in range(0, len(missing), bs)]
+    for b_idx, grp in enumerate(batches, 1):
+        _synth_group_recursive(grp, depth=0)
+        print(
+            f"[GEMINI-TTS] Batch {b_idx}/{len(batches)} OK | Done {len(clips)}/{len(segments)} segs | Reqs={total_reqs} | Elapsed={time.time()-t0:.1f}s",
+            flush=True,
+        )
+
+    print(f"[GEMINI-TTS-DONE] {len(clips)}/{len(segments)} segs in {time.time()-t0:.1f}s ({total_reqs} API reqs, voice={chosen_voice})", flush=True)
+    return clips, set(), chosen_voice
 
 
 def make_soft_whoosh(duration_s: float = 0.36, sr: int = TARGET_SR) -> np.ndarray:
@@ -1835,12 +2320,60 @@ _THOUSANDS_DOT_RE = re.compile(r"\b\d{1,3}(?:\.\d{3})+\b")
 _INTRO_SLANG_RE = re.compile(r"\b(?:các\s+con\s+vợ|mấy\s+ní)\b", flags=re.IGNORECASE)
 
 
+def _parse_zh_srt_intervals(srt_path: Path) -> list[tuple[float, float]]:
+    if not srt_path.is_file():
+        return []
+    txt = srt_path.read_text(encoding="utf-8-sig", errors="ignore").replace("\r\n", "\n")
+    ivs: list[tuple[float, float]] = []
+    for blk in re.split(r"\n{2,}", txt.strip()):
+        m = re.search(r"(\d+):(\d+):(\d+)[,.](\d+)\s*-->\s*(\d+):(\d+):(\d+)[,.](\d+)", blk)
+        if m:
+            g = [int(x) for x in m.groups()]
+            t0 = g[0] * 3600 + g[1] * 60 + g[2] + g[3] / 1000.0
+            t1 = g[4] * 3600 + g[5] * 60 + g[6] + g[7] / 1000.0
+            if t1 >= t0:
+                ivs.append((t0, t1))
+    return ivs
+
+
+def _auto_find_part_srt_and_dur(script_json_path: Path) -> tuple[list[tuple[float, float]], float, bool]:
+    """Tự động tìm zh_hardsub_raw.srt & thời lượng thực của phần phim tương ứng để chống lệch cảnh."""
+    parent_name = script_json_path.parent.name
+    is_partial_test = "TEST" in parent_name.upper()
+    m_p = re.match(r"^REVIEW_(P\d+)", parent_name, flags=re.IGNORECASE)
+    if not m_p:
+        return [], 0.0, is_partial_test
+    part_tag = m_p.group(1).upper()
+    series_dir = script_json_path.parent.parent
+    zh_srt = series_dir / part_tag / "02_buoc3_hardsub_va_am_thanh" / "zh_hardsub_raw.srt"
+    norm_rep = series_dir / part_tag / "00_buoc1_chuan_hoa" / "norm_report.json"
+    ivs = _parse_zh_srt_intervals(zh_srt)
+    norm_dur = 0.0
+    if norm_rep.is_file():
+        try:
+            nd = json.loads(norm_rep.read_text(encoding="utf-8"))
+            cand = float(nd.get("video_duration_s") or nd.get("audio_duration_s") or 0.0)
+            if cand <= 60.0:
+                cand = float(((nd.get("before") or {}).get("format") or {}).get("duration") or 0.0)
+            if cand > 60.0:
+                norm_dur = cand
+        except Exception:
+            pass
+    srt_end = ivs[-1][1] if ivs else 0.0
+    eff_dur = max(norm_dur, srt_end + 300.0) if srt_end > 0.0 else norm_dur
+    return ivs, eff_dur, is_partial_test
+
+
 def validate_script_json(
     script_data: dict[str, Any],
     src_dur: float = 14400.0,
     allow_legacy_act_labels: bool = False,
+    allow_legacy_shots: bool | None = None,
+    zh_srt_intervals: list[tuple[float, float]] | None = None,
+    is_partial_test: bool = False,
 ) -> dict[str, Any]:
-    """Kiểm định kịch bản: đủ từ, câu đơn gọn <=27 từ / <=135 ký tự, ngắt phẩy hơi thở, số chữ, sạch 10 câu đầu, 0 shot trùng."""
+    """Kiểm định kịch bản: đủ từ, câu đơn gọn <=27 từ / <=135 ký tự, ngắt phẩy hơi thở, số chữ, sạch 10 câu đầu, 0 shot trùng, chống rải đều & chống lệch mốc SRT."""
+    eff_allow_legacy_shots = allow_legacy_act_labels if allow_legacy_shots is None else allow_legacy_shots
     segs = script_data["segments"]
     words = sum(len(str(s["text_vi"]).split()) for s in segs)
     pauses = sum(float(s.get("pause_after_s", 0.30)) for s in segs)
@@ -1947,10 +2480,104 @@ def validate_script_json(
         raise AssertionError(
             f"Lời đọc nhắc 'Hồi 1/2/3 / Mở đầu hồi...' (cần kể liền mạch 1 mạch): segs={meta_act_ref_segs[:8]}"
         )
-    if dense_shot_chains and not allow_legacy_act_labels:
+    if dense_shot_chains and not eff_allow_legacy_shots:
         raise AssertionError(
             f"Chuỗi shot bám sát nguồn >= 15s (nguy cơ Visual Content ID, cần nhảy cóc 6-15s): {dense_shot_chains[:6]}"
         )
+
+    # Phát hiện shots rải đều cơ học (công thức cộng đều t_start + i * step thay vì bám mốc thoại thực tế trong SRT)
+    linear_step_windows: list[str] = []
+    t0_pairs = [(int(s["id"]), float(s["shots"][0][0])) for s in segs if s.get("shots")]
+    steps0 = [round(t0_pairs[i][1] - t0_pairs[i - 1][1], 2) for i in range(1, len(t0_pairs))]
+    if steps0:
+        # (a) Chuỗi liên tiếp >= 12 bước nhảy giống hệt nhau (sai số <= 0.05s)
+        run_start = 0
+        for i in range(1, len(steps0)):
+            if steps0[i] <= 0 or steps0[i - 1] <= 0 or abs(steps0[i] - steps0[i - 1]) > 0.05:
+                run_len = i - run_start
+                if run_len >= 12:
+                    linear_step_windows.append(
+                        f"run segs #{t0_pairs[run_start][0]}..#{t0_pairs[i][0]} (step~{steps0[run_start]:.2f}s x {run_len})"
+                    )
+                run_start = i
+        if len(steps0) - run_start >= 12 and steps0[run_start] > 0:
+            linear_step_windows.append(
+                f"run segs #{t0_pairs[run_start][0]}..#{t0_pairs[-1][0]} (step~{steps0[run_start]:.2f}s x {len(steps0) - run_start})"
+            )
+        # (b) Cửa sổ trượt 30 bước có >= 75% bước trùng nhau (làm tròn 0.1s)
+        for w0 in range(0, max(0, len(steps0) - 24), 10):
+            win = [round(x, 1) for x in steps0[w0 : w0 + 30] if x > 0]
+            if len(win) < 24:
+                continue
+            top_val, top_cnt = Counter(win).most_common(1)[0]
+            if top_cnt >= int(math.ceil(0.75 * len(win))):
+                id0 = t0_pairs[w0][0]
+                id1 = t0_pairs[min(w0 + 30, len(t0_pairs) - 1)][0]
+                linear_step_windows.append(
+                    f"window segs #{id0}..#{id1} (mode_step={top_val:.1f}s, {top_cnt}/{len(win)})"
+                )
+    if linear_step_windows and not eff_allow_legacy_shots:
+        raise AssertionError(
+            f"Shots rải đều cơ học (cần bám sát mốc thoại thực tế trong zh_hardsub_raw.srt): {linear_step_windows[:6]}"
+        )
+
+    # Cổng chống lệch mốc phim & nhảy cảnh bất thường (bài học triệt để từ K1_021)
+    backtrack_jumps: list[str] = []
+    for i in range(1, len(t0_pairs)):
+        diff = t0_pairs[i][1] - t0_pairs[i - 1][1]
+        if diff < -45.0:
+            backtrack_jumps.append(f"#{t0_pairs[i-1][0]}({t0_pairs[i-1][1]:.1f}s)->#{t0_pairs[i][0]}({t0_pairs[i][1]:.1f}s)")
+    if backtrack_jumps and not eff_allow_legacy_shots:
+        raise AssertionError(
+            f"Shots nhảy lùi > 45s trái mạch thời gian phim: {backtrack_jumps[:6]}"
+        )
+
+    huge_plot_gaps: list[str] = []
+    hq_srt_match_ratio: float | None = None
+    dead_zone_quotes: list[int] = []
+    ivs_srt = zh_srt_intervals or []
+    if ivs_srt:
+        srt_end = float(ivs_srt[-1][1])
+        if (not is_partial_test) and len(segs) >= 50 and srt_end >= 600.0:
+            first_t0 = t0_pairs[0][1]
+            last_t1 = max(float(b) for _a, b in segs[-1]["shots"])
+            if first_t0 > max(240.0, 0.06 * srt_end) and not eff_allow_legacy_shots:
+                raise AssertionError(
+                    f"Kịch bản bỏ sót mở đầu quá dài: shot đầu={first_t0:.1f}s > {max(240.0, 0.06 * srt_end):.1f}s (srt_end={srt_end:.1f}s)"
+                )
+            if last_t1 < 0.88 * srt_end and not eff_allow_legacy_shots:
+                raise AssertionError(
+                    f"Kịch bản hụt đuôi phim (timeline_end_shortfall): shot cuối={last_t1:.1f}s < 88% srt_end={srt_end:.1f}s"
+                )
+            for i in range(1, len(t0_pairs)):
+                gap = t0_pairs[i][1] - t0_pairs[i - 1][1]
+                if gap > 420.0:
+                    a_g, b_g = t0_pairs[i - 1][1] + 10.0, t0_pairs[i][1] - 10.0
+                    skipped_lines = sum(1 for s0, s1 in ivs_srt if s0 >= a_g and s1 <= b_g)
+                    if skipped_lines >= 30:
+                        huge_plot_gaps.append(
+                            f"#{t0_pairs[i-1][0]}->{t0_pairs[i][0]} ({gap:.0f}s, {skipped_lines} zh lines)"
+                        )
+            if huge_plot_gaps and not eff_allow_legacy_shots:
+                raise AssertionError(
+                    f"Bỏ trống mạch thoại dài > 7 phút (>=30 câu gốc): {huge_plot_gaps[:6]}"
+                )
+
+        hq_segs = [s for s in segs if s.get("kind") == "highlight_quote" and s.get("shots")]
+        if len(hq_segs) >= 5:
+            hit_cnt = 0
+            for s in hq_segs:
+                qa = min(float(a) for a, _b in s["shots"])
+                qb = max(float(b) for _a, b in s["shots"])
+                if any(not (s1 < qa - 2.5 or s0 > qb + 2.5) for s0, s1 in ivs_srt):
+                    hit_cnt += 1
+                else:
+                    dead_zone_quotes.append(int(s["id"]))
+            hq_srt_match_ratio = round(hit_cnt / float(len(hq_segs)), 3)
+            if hq_srt_match_ratio < 0.80 and not eff_allow_legacy_shots:
+                raise AssertionError(
+                    f"Tỷ lệ Highlight Quote khớp vùng thoại SRT quá thấp ({hit_cnt}/{len(hq_segs)} = {hq_srt_match_ratio:.1%} < 80%): dead_ids={dead_zone_quotes[:10]}"
+                )
 
     return {
         "segments": len(segs),
@@ -1964,6 +2591,11 @@ def validate_script_json(
         "intro_slang_segs": intro_slang_segs,
         "meta_act_ref_segs": meta_act_ref_segs,
         "dense_shot_chains": dense_shot_chains,
+        "linear_step_windows": linear_step_windows,
+        "backtrack_jumps": backtrack_jumps,
+        "huge_plot_gaps": huge_plot_gaps,
+        "hq_srt_match_ratio": hq_srt_match_ratio,
+        "dead_zone_quotes": dead_zone_quotes,
     }
 
 
@@ -2004,19 +2636,45 @@ def main() -> int:
     ap.add_argument("--remix-voice-file", type=Path, default=None, help="Tron lai nhac nen local tu file .voice.m4a san co (0 GPU)")
     ap.add_argument("--bgm-plan-json", type=Path, default=None, help="File JSON chi dinh ro cac truong doan mood/start_s/end_s")
     ap.add_argument("--allow-legacy-act-labels", action="store_true", help="Cho phep kich ban cu co nhac Hoi 1/2/3 khi remix lai audio")
+    ap.add_argument("--reuse-audio-m4a", type=Path, default=None, help="Tai su dung truc tiep file .vi.m4a co san (0s TTS)")
+    ap.add_argument("--reuse-srt", type=Path, default=None, help="File .vi.srt tuong ung khi dung --reuse-audio-m4a")
+    ap.add_argument("--reuse-voice-m4a", type=Path, default=None, help="File .voice.m4a tuy chon copy kem khi dung --reuse-audio-m4a")
+    ap.add_argument("--tts-engine", choices=["vieneu", "gemini"], default="vieneu", help="Engine TTS: vieneu (GPU) | gemini (3.8-flash-tts local 0d GPU)")
+    ap.add_argument("--gemini-voice", default="auto", help="auto (luan phien Sulafat/Despina/Aoede) hoac Sulafat|Despina|Aoede|Kore|1|2|3")
+    ap.add_argument("--gemini-model", default=GEMINI_TTS_DEFAULT_MODEL)
+    ap.add_argument("--gemini-batch-segs", type=int, default=14)
+    ap.add_argument("--tts-only", action="store_true", help="Chi tong hop TTS + tron BGM xuat .vi.m4a, .voice.m4a, .vi.srt local (0 GPU)")
     ap.add_argument("--group-max-segs", type=int, default=2, help="Gom toi da N cau lien ke nhau doc lien hoi (1=tat)")
     ap.add_argument("--group-max-chars", type=int, default=215, help="Tran ky tu cho 1 cum cau gom doc lien hoi")
     args = ap.parse_args()
 
     script_data = json.loads(args.script_json.read_text(encoding="utf-8"))
-    dry_src_dur = float(script_data.get("source_duration_s") or 14400.0)
+    zh_srt_ivs, auto_src_dur, is_partial_test = _auto_find_part_srt_and_dur(args.script_json)
+    dry_src_dur = float(script_data.get("source_duration_s") or auto_src_dur or 14400.0)
     if args.source_video and args.source_video.is_file():
         info = probe_video_info(args.source_video)
         dry_src_dur = float(info["duration"])
     else:
         info = None
-    allow_legacy = bool(args.allow_legacy_act_labels or args.remix_voice_file is not None or args.audio_only_sync_srt is not None)
-    v_meta = validate_script_json(script_data, src_dur=dry_src_dur, allow_legacy_act_labels=allow_legacy)
+    allow_legacy_text = bool(
+        args.allow_legacy_act_labels
+        or args.remix_voice_file is not None
+        or args.audio_only_sync_srt is not None
+        or args.reuse_audio_m4a is not None
+    )
+    allow_legacy_shots = bool(
+        args.allow_legacy_act_labels
+        or args.remix_voice_file is not None
+        or args.audio_only_sync_srt is not None
+    )
+    v_meta = validate_script_json(
+        script_data,
+        src_dur=dry_src_dur,
+        allow_legacy_act_labels=allow_legacy_text,
+        allow_legacy_shots=allow_legacy_shots,
+        zh_srt_intervals=zh_srt_ivs,
+        is_partial_test=is_partial_test,
+    )
     print("[VALIDATE-SCRIPT]", json.dumps(v_meta, ensure_ascii=False), flush=True)
 
     if args.dry_run_hud:
@@ -2027,18 +2685,73 @@ def main() -> int:
         print(f"[DRY-OVERLAY] Saved {ov} (1920x1080, center={cw}x{OUT_H}@x={cx})", flush=True)
         return 0
 
-    if (not args.bgm or not args.bgm.is_file()) and args.bgm_dir and args.bgm_dir.is_dir():
-        cand_m = args.bgm_dir / MOOD_BGM_FILES["chill"]
-        if cand_m.is_file():
-            args.bgm = cand_m
-    if not args.bgm or not args.bgm.is_file():
-        raise FileNotFoundError(f"Thiếu file nhạc nền BGM: {args.bgm}")
+    if args.reuse_audio_m4a is None:
+        if (not args.bgm or not args.bgm.is_file()) and args.bgm_dir and args.bgm_dir.is_dir():
+            cand_m = args.bgm_dir / MOOD_BGM_FILES["chill"]
+            if cand_m.is_file():
+                args.bgm = cand_m
+        if not args.bgm or not args.bgm.is_file():
+            raise FileNotFoundError(f"Thiếu file nhạc nền BGM: {args.bgm}")
 
     segs = script_data["segments"]
     out_mp4 = args.out_dir / args.name
     stem = out_mp4.stem
     out_m4a = args.out_dir / f"{stem}.vi.m4a"
     out_srt = args.out_dir / f"{stem}.vi.srt"
+
+    if args.tts_only:
+        args.out_dir.mkdir(parents=True, exist_ok=True)
+        voice_label = args.vi_voice
+        if args.tts_engine == "gemini":
+            clips, paired_next_ids, chosen_g = synthesize_review_voice_gemini(
+                segs,
+                gemini_voice=args.gemini_voice,
+                gemini_model=args.gemini_model,
+                cache_dir=args.out_dir / "_gemini_tts_cache",
+                batch_segs=int(args.gemini_batch_segs),
+                script_path=args.script_json,
+                out_name=args.name,
+            )
+            voice_label = f"gemini:{chosen_g}"
+        else:
+            clips, paired_next_ids = synthesize_review_voice(
+                segs,
+                args.vi_voice,
+                args.clone_ref_wav,
+                allow_cpu=args.allow_cpu,
+                group_max_segs=int(args.group_max_segs),
+                group_max_chars=int(args.group_max_chars),
+            )
+            voice_label = f"clone:{args.clone_ref_wav.name}" if args.clone_ref_wav else args.vi_voice
+
+        loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
+        placed_tts, total_dur, used_moods, span_report = build_review_audio(
+            segs,
+            clips,
+            args.bgm,
+            out_m4a,
+            out_srt,
+            bgm_dir=args.bgm_dir,
+            bgm_mode=args.bgm_mode,
+            bgm_plan=loaded_bgm_plan,
+            paired_next_ids=paired_next_ids,
+        )
+        tts_rep = {
+            "output_m4a": str(out_m4a),
+            "output_voice_m4a": str(out_m4a.with_name(f"{stem}.voice.m4a")),
+            "output_srt": str(out_srt),
+            "segments": len(placed_tts),
+            "duration_s": round(total_dur, 3),
+            "voice": voice_label,
+            "tts_engine": args.tts_engine,
+            "bgm_mode": args.bgm_mode,
+            "bgm_moods_used": used_moods,
+            "bgm_transitions": max(0, len(span_report) - 1),
+            "bgm_spans": span_report,
+        }
+        (args.out_dir / "tts_only_report.json").write_text(json.dumps(tts_rep, ensure_ascii=False, indent=2), encoding="utf-8")
+        print("[TTS-ONLY-COMPLETE]", json.dumps(tts_rep, ensure_ascii=False), flush=True)
+        return 0
 
     if args.audio_only_sync_srt is not None or args.remix_voice_file is not None:
         if not args.audio_only_sync_srt or not args.audio_only_sync_srt.is_file():
@@ -2105,27 +2818,77 @@ def main() -> int:
                 creationflags=_NO_WIN,
             )
 
-        clips, paired_next_ids = synthesize_review_voice(
-            segs,
-            args.vi_voice,
-            args.clone_ref_wav,
-            allow_cpu=args.allow_cpu,
-            group_max_segs=int(args.group_max_segs),
-            group_max_chars=int(args.group_max_chars),
-        )
+        if args.reuse_audio_m4a is not None:
+            if not args.reuse_audio_m4a.is_file():
+                raise FileNotFoundError(f"Thiếu file --reuse-audio-m4a: {args.reuse_audio_m4a}")
+            if not args.reuse_srt or not args.reuse_srt.is_file():
+                raise FileNotFoundError(f"Thiếu file --reuse-srt: {args.reuse_srt}")
+            au_info = probe_video_info(args.reuse_audio_m4a)
+            total_dur = float(au_info["duration"] or au_info["audio_duration"])
+            slots, _ = _parse_srt_slots(args.reuse_srt, target_duration_s=total_dur)
+            if len(slots) != len(segs):
+                raise ValueError(f"Số câu --reuse-srt ({len(slots)}) != segments ({len(segs)})")
+            slots[-1]["slot_end"] = total_dur
+            placed = [
+                {
+                    "seg": seg,
+                    "voice_start": float(sl["start"]),
+                    "voice_end": float(sl["end"]),
+                    "slot_end": float(sl["slot_end"]),
+                }
+                for seg, sl in zip(segs, slots)
+            ]
+            args.out_dir.mkdir(parents=True, exist_ok=True)
+            if args.reuse_audio_m4a.resolve() != out_m4a.resolve():
+                shutil.copy2(args.reuse_audio_m4a, out_m4a)
+            if args.reuse_srt.resolve() != out_srt.resolve():
+                shutil.copy2(args.reuse_srt, out_srt)
+            if args.reuse_voice_m4a is not None and args.reuse_voice_m4a.is_file():
+                out_voice_m4a = out_m4a.with_name(f"{stem}.voice.m4a")
+                if args.reuse_voice_m4a.resolve() != out_voice_m4a.resolve():
+                    shutil.copy2(args.reuse_voice_m4a, out_voice_m4a)
+            loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
+            if loaded_bgm_plan:
+                used_moods = list(dict.fromkeys(str(it.get("mood") or "chill") for it in loaded_bgm_plan))
+                span_report = loaded_bgm_plan
+            else:
+                used_moods = ["reused_audio"]
+                span_report = []
+            print(f"[REUSE-AUDIO] Reusing {out_m4a.name} ({total_dur:.3f}s, {len(placed)} segs, 0.0s TTS)", flush=True)
+        else:
+            if args.tts_engine == "gemini":
+                clips, paired_next_ids, chosen_g = synthesize_review_voice_gemini(
+                    segs,
+                    gemini_voice=args.gemini_voice,
+                    gemini_model=args.gemini_model,
+                    cache_dir=args.out_dir / "_gemini_tts_cache",
+                    batch_segs=int(args.gemini_batch_segs),
+                    script_path=args.script_json,
+                    out_name=args.name,
+                )
+                args.vi_voice = f"gemini:{chosen_g}"
+            else:
+                clips, paired_next_ids = synthesize_review_voice(
+                    segs,
+                    args.vi_voice,
+                    args.clone_ref_wav,
+                    allow_cpu=args.allow_cpu,
+                    group_max_segs=int(args.group_max_segs),
+                    group_max_chars=int(args.group_max_chars),
+                )
 
-        loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
-        placed, total_dur, used_moods, span_report = build_review_audio(
-            segs,
-            clips,
-            args.bgm,
-            out_m4a,
-            out_srt,
-            bgm_dir=args.bgm_dir,
-            bgm_mode=args.bgm_mode,
-            bgm_plan=loaded_bgm_plan,
-            paired_next_ids=paired_next_ids,
-        )
+            loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
+            placed, total_dur, used_moods, span_report = build_review_audio(
+                segs,
+                clips,
+                args.bgm,
+                out_m4a,
+                out_srt,
+                bgm_dir=args.bgm_dir,
+                bgm_mode=args.bgm_mode,
+                bgm_plan=loaded_bgm_plan,
+                paired_next_ids=paired_next_ids,
+            )
 
         if bg_dl is not None:
             t_w = time.time()

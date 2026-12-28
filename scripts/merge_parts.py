@@ -315,7 +315,11 @@ def merge_parts(
         else:
             log(f"Đang đồng bộ thành phẩm gộp lên {remote_out} ...")
             subprocess.run(
-                ["rclone", "copy", str(out_dir), remote_out, "--exclude", "concat_list.txt"],
+                [
+                    "rclone", "copy", str(out_dir), remote_out,
+                    "--exclude", "concat_list.txt",
+                    "--drive-chunk-size", "128M", "--buffer-size", "64M", "--transfers", "4",
+                ],
                 check=True,
                 creationflags=_NO_WIN,
             )

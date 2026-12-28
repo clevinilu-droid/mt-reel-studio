@@ -50,5 +50,7 @@
 | `63749133` | RTX 4060 Ti (Alberta, CA) | Treo `loading` quá 260s không mở SSH (instance `68256474`, 2026-12-27). |
 | `63912393` | RTX 4080 laptop (Kazakhstan, KZ) | Rớt SSH giữa chừng khi đang chạy `render_review_video.py` (`85.92.121.239`, instance `68270378`, 2026-12-27). |
 
+| `68287034` | RTX 4070S Ti | Fail NVENC (instance `68474872`): SSH failed: Welcome to vast.ai. If authentication fails, try again after a few seconds, and double check your ssh key. Have fun! [h264_nvenc @ 0x581d16b11100] Cannot load libnvidia (2026-12-28). |
+
 ## 3. Lưu Ý Cài Môi Trường OCR (Tránh Rơi Về CPU)
 - Khi chạy `step3_ocr_sheet_fast.py` trên image `pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime`, luôn cài đủ `onnxruntime-gpu rapidocr-onnxruntime nvidia-cudnn-cu12 nvidia-cublas-cu12` và chạy `ldconfig` cho `nvidia/*/lib` để `RapidOCR` chạy trên GPU CUDA (tránh rơi về CPU).

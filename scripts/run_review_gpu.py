@@ -255,8 +255,7 @@ def _run_on_instance(
         "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 vieneu librosa soundfile pillow transformers huggingface_hub 'PyNvVideoCodec>=3.0.0' && "
         "  rm -rf /tmp/wheels_cu124 && "
         "  python3 -c 'import torch, vieneu, librosa, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
-        "fi && "
-        + VIENEU_FAST_SYNC_SH
+        "fi" + ("" if args.reuse_drive_audio else " && " + VIENEU_FAST_SYNC_SH)
     )
     print("[SETUP-PY]", _ssh_run(endpoints, py_cmd, timeout=480, tries=3).strip(), flush=True)
 
@@ -288,7 +287,7 @@ def _run_on_instance(
         parallel_dl_flags = f" --drive-source '{args.drive_source}' --nvme-cache-path '{cache_mp4}'"
 
     # Gom toàn bộ scripts + assets tĩnh/riêng vào 1 luồng tar.gz qua 1 lệnh SSH duy nhất
-    bgm_mp3s = sorted(args.bgm_dir.glob("*.mp3")) if (args.bgm_dir is not None and args.bgm_dir.is_dir()) else []
+    bgm_mp3s = [] if args.reuse_drive_audio else (sorted(args.bgm_dir.glob("*.mp3")) if (args.bgm_dir is not None and args.bgm_dir.is_dir()) else [])
     bundle_items: list[tuple[Path, str]] = [
         (ROOT / "scripts" / "render_review_video.py", "/workspace/scripts/render_review_video.py"),
         (args.script_json, "/workspace/run/review_script.json"),
@@ -311,6 +310,25 @@ def _run_on_instance(
 
     push_bundle_if_changed(endpoints, bundle_items)
 
+    reuse_audio_flags = ""
+    if args.reuse_drive_audio:
+        stem = Path(args.name).stem
+        ra_dir = "/workspace/run/reuse_audio"
+        print(f"[REUSE-DRIVE-AUDIO] Pulling {stem}.vi.m4a / .vi.srt / .voice.m4a from {args.drive_out} ...", flush=True)
+        ra_cmd = (
+            f"rm -rf '{ra_dir}' && mkdir -p '{ra_dir}' && "
+            f"rclone copy '{args.drive_out}' '{ra_dir}' "
+            f"--include '{stem}.vi.m4a' --include '{stem}.vi.srt' --include '{stem}.voice.m4a' "
+            f"--transfers 4 --drive-chunk-size 64M --retries 5 && "
+            f"test -s '{ra_dir}/{stem}.vi.m4a' && test -s '{ra_dir}/{stem}.vi.srt' && echo REUSE_AUDIO_OK"
+        )
+        _ssh_run(endpoints, ra_cmd, timeout=300, tries=3)
+        reuse_audio_flags = (
+            f" --reuse-audio-m4a '{ra_dir}/{stem}.vi.m4a'"
+            f" --reuse-srt '{ra_dir}/{stem}.vi.srt'"
+            f" --reuse-voice-m4a '{ra_dir}/{stem}.voice.m4a'"
+        )
+
     run_cmd = (
         f"python3 -u /workspace/scripts/render_review_video.py "
         f"--source-video /workspace/run/source_norm.mp4 "
@@ -326,7 +344,7 @@ def _run_on_instance(
         f"--crop-y {int(args.crop_y)} "
         f"--crop-top-h {int(args.crop_top_h)} "
         f"--workers {int(args.workers)} "
-        f"--render-backend '{args.render_backend}'{parallel_dl_flags}{clone_flag}{bgm_plan_flag} && "
+        f"--render-backend '{args.render_backend}'{parallel_dl_flags}{clone_flag}{bgm_plan_flag}{reuse_audio_flags} && "
         f"printf '%s\\n' '{args.drive_source}' > /workspace/run/source_norm.src"
     )
     print("[RUN-REVIEW] Rendering on Vast GPU (detached anti-drop SSH) ...", flush=True)
@@ -371,15 +389,85 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=0, help="Port SSH cua instance tai su dung")
     ap.add_argument("--alt-host", default="", help="Host du phong (Vast proxy) cua instance tai su dung")
     ap.add_argument("--alt-port", type=int, default=0, help="Port du phong cua instance tai su dung")
+    ap.add_argument("--reuse-drive-audio", action="store_true", help="Keo lai .vi.m4a/.vi.srt/.voice.m4a tu --drive-out va bo qua TTS")
+    ap.add_argument("--tts-engine", choices=["gemini", "vieneu"], default="gemini", help="gemini (mac dinh: 3.8-flash-tts local 0d GPU, khong gui key len Vast) | vieneu (GPU)")
+    ap.add_argument("--gemini-voice", default="auto", help="auto (luan phien Sulafat/Despina/Aoede) hoac Sulafat|Despina|Aoede|Kore|1|2|3")
+    ap.add_argument("--gemini-model", default="gemini-3.8-flash-tts")
+    ap.add_argument("--gemini-batch-segs", type=int, default=15)
+    ap.add_argument("--force-tts", action="store_true", help="Tong hop lai audio Gemini TTS ngay ca khi local da co .vi.m4a")
+    ap.add_argument("--force", action="store_true", help="Render lai ngay ca khi local da co file .mp4")
     args = ap.parse_args()
 
     args.local_out.mkdir(parents=True, exist_ok=True)
     out_mp4 = args.local_out / args.name
-    if out_mp4.is_file() and out_mp4.stat().st_size > 5_000_000:
+    if (not args.force) and out_mp4.is_file() and out_mp4.stat().st_size > 5_000_000:
         if args.reuse_instance and not args.keep_gpu:
             destroy_instance(int(args.reuse_instance))
         print(f"[SUCCESS] Output already exists, skipping render: {out_mp4}", flush=True)
         return 0
+
+    # Pre-Flight Check local (0d GPU) truoc khi thue Vast.ai / goi TTS
+    preflight_cmd = [
+        sys.executable, "-u", str(ROOT / "scripts" / "render_review_video.py"),
+        "--script-json", str(args.script_json),
+        "--crop-y", str(int(args.crop_y)),
+        "--crop-top-h", str(int(args.crop_top_h)),
+        "--out-dir", str(args.local_out),
+        "--dry-run-hud",
+    ]
+    if args.watermark and args.watermark.is_file():
+        preflight_cmd += ["--watermark", str(args.watermark)]
+    pf = subprocess.run(preflight_cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WIN)
+    if pf.returncode != 0:
+        raise RuntimeError(f"PRE-FLIGHT CHECK FAILED (0d GPU saved!): {((pf.stdout or '') + (pf.stderr or '')).strip()[-1000:]}")
+    print("[PRE-FLIGHT-OK] Kich ban pass toan bo cong kiem dinh & doi chieu SRT (0d GPU).", flush=True)
+
+    # Neu dung Gemini TTS va chua bat --reuse-drive-audio -> tong hop local 0d GPU (bao mat tuyet doi API key) roi day Drive
+    eff_tts_engine = "vieneu" if (args.clone_ref_wav is not None and args.clone_ref_wav.is_file() and args.tts_engine == "gemini") else args.tts_engine
+    if (not args.reuse_drive_audio) and eff_tts_engine == "gemini":
+        stem = Path(args.name).stem
+        local_m4a = args.local_out / f"{stem}.vi.m4a"
+        local_srt = args.local_out / f"{stem}.vi.srt"
+        if args.force_tts or not (local_m4a.is_file() and local_m4a.stat().st_size > 100_000 and local_srt.is_file() and local_srt.stat().st_size > 500):
+            tts_cmd = [
+                sys.executable, "-u", str(ROOT / "scripts" / "render_review_video.py"),
+                "--script-json", str(args.script_json),
+                "--out-dir", str(args.local_out),
+                "--name", args.name,
+                "--bgm-dir", str(args.bgm_dir),
+                "--bgm-mode", args.bgm_mode,
+                "--tts-engine", "gemini",
+                "--gemini-voice", args.gemini_voice,
+                "--gemini-model", args.gemini_model,
+                "--gemini-batch-segs", str(int(args.gemini_batch_segs)),
+                "--tts-only",
+            ]
+            if args.bgm and args.bgm.is_file():
+                tts_cmd += ["--bgm", str(args.bgm)]
+            if args.bgm_plan_json and args.bgm_plan_json.is_file():
+                tts_cmd += ["--bgm-plan-json", str(args.bgm_plan_json)]
+            print("[LOCAL-GEMINI-TTS] Synthesizing emotional voice locally (0d GPU, API keys stay on Windows)...", flush=True)
+            subprocess.run(tts_cmd, check=True, cwd=str(ROOT), creationflags=_NO_WIN)
+        else:
+            print(f"[LOCAL-GEMINI-TTS] Reusing existing local audio: {local_m4a.name}", flush=True)
+        print(f"[LOCAL->DRIVE-AUDIO] Uploading {stem}.vi.m4a / .vi.srt / .voice.m4a to {args.drive_out} ...", flush=True)
+        subprocess.run(
+            [
+                "rclone", "copy", str(args.local_out), args.drive_out,
+                "--include", f"{stem}.vi.m4a", "--include", f"{stem}.vi.srt", "--include", f"{stem}.voice.m4a",
+                "--include", "tts_only_report.json",
+                "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "5",
+            ],
+            check=True,
+            creationflags=_NO_WIN,
+        )
+        args.reuse_drive_audio = True
+        tts_rep_p = args.local_out / "tts_only_report.json"
+        if tts_rep_p.is_file():
+            try:
+                args.vi_voice = str(json.loads(tts_rep_p.read_text(encoding="utf-8")).get("voice") or args.vi_voice)
+            except Exception:
+                pass
 
     lock_f = args.local_out / ".r3_render.lock"
     if lock_f.is_file():
