@@ -595,9 +595,9 @@ def _split_gemini_batch_waveform(
     if len(valleys) < n - 1:
         return None
 
-    # Giữ tối đa 90 thung lũng rộng/sâu nhất (giữ thứ tự thời gian) để DP chạy < 1ms
-    if len(valleys) > 90:
-        ranked = sorted(enumerate(valleys), key=lambda x: -(x[1][1] - 0.6 * x[1][2]))[:90]
+    # Giữ tối đa 130 thung lũng rộng/sâu nhất (giữ thứ tự thời gian) để DP chạy < 1ms
+    if len(valleys) > 130:
+        ranked = sorted(enumerate(valleys), key=lambda x: -(x[1][1] - 0.6 * x[1][2]))[:130]
         valleys = [valleys[idx] for idx in sorted(r[0] for r in ranked)]
 
     words_list = [max(1, len(str(t).split())) for t in texts]
@@ -903,7 +903,7 @@ def synthesize_review_voice_gemini(
             with pool_lock:
                 clips[int(seg["id"])] = nc
 
-    bs = max(1, min(20, int(batch_segs)))
+    bs = max(1, min(32, int(batch_segs)))
     batches = [missing[i : i + bs] for i in range(0, len(missing), bs)]
     done_b = 0
     with ThreadPoolExecutor(max_workers=eff_workers) as pool:
@@ -1413,11 +1413,8 @@ _ANTI_CID_KB_PROFILES: tuple[dict[str, float], ...] = (
     {"z0": 0.866, "z1": 0.912, "tx0":  0.022, "tx1":  0.000, "ty0": -0.010, "ty1":  0.012, "deg": -1.25, "tint": -1.0},
 )
 _ANTI_CID_SPEEDS: tuple[float, ...] = (1.09, 1.15, 1.11, 1.16)
-_ANTI_CID_SEARCH_OFFSETS: tuple[float, ...] = (
-    4.2, -4.2, 8.4, -8.4, 12.6, -12.6, 16.8, -16.8, 21.0, -21.0, 26.0, -26.0,
-    31.5, -31.5, 37.0, -37.0, 42.5, -42.5, 48.0, -48.0, 54.0, -54.0, 60.0, -60.0,
-    66.0, -66.0, 72.0, -72.0,
-)
+_ANTI_CID_NEAR_OFFSETS: tuple[float, ...] = (3.8, -3.8, 7.6, -7.6, 11.4, -11.4, 15.2, -15.2)
+_ANTI_CID_FAR_OFFSETS: tuple[float, ...] = (20.0, -20.0, 26.0, -26.0, 33.0, -33.0, 40.0, -40.0, 48.0, -48.0, 58.0, -58.0)
 
 
 def _is_clear_sorted(
@@ -1462,20 +1459,35 @@ def _resolve_non_close_start(
     alloc_starts: list[float],
     alloc_ivs: list[tuple[float, float]],
     min_gap: float = 3.6,
-    fallback_gaps: tuple[float, ...] = (2.4, 1.5, 0.5, 0.05),
+    fallback_gaps: tuple[float, ...] = (2.4, 1.5, 0.55),
 ) -> float:
-    """Giữ khoảng cách >= min_gap giữa các mảnh đã cấp phát (O(log N)), chống chồng lấn & chống trôi cảnh."""
+    """Giữ khoảng cách >= min_gap ưu tiên trong phạm vi cảnh gốc (<=15.2s), tránh trôi sang cảnh khác."""
     hi_lim = max(1.5, float(src_dur) - float(span_src) - 0.5)
     c0 = max(1.0, min(hi_lim, float(cand)))
 
     if _is_clear_sorted(c0, span_src, alloc_starts, alloc_ivs, min_gap):
         return c0
 
-    cands = [max(1.0, min(hi_lim, c0 + off)) for off in _ANTI_CID_SEARCH_OFFSETS]
+    near_cands = [max(1.0, min(hi_lim, c0 + off)) for off in _ANTI_CID_NEAR_OFFSETS]
+    far_cands = [max(1.0, min(hi_lim, c0 + off)) for off in _ANTI_CID_FAR_OFFSETS]
+
+    # Ưu tiên tuyệt đối quanh cảnh gốc (<= 15.2s)
     for g in (min_gap, *fallback_gaps):
-        for x in cands:
+        if g < min_gap and _is_clear_sorted(c0, span_src, alloc_starts, alloc_ivs, g):
+            return c0
+        for x in near_cands:
             if _is_clear_sorted(x, span_src, alloc_starts, alloc_ivs, g):
                 return x
+
+    # Chỉ mở rộng ra xa (> 15.2s) khi toàn bộ cửa sổ 30s quanh cảnh đều chật cứng
+    for g in (min_gap, 2.4, 1.0, 0.1):
+        for x in far_cands:
+            if _is_clear_sorted(x, span_src, alloc_starts, alloc_ivs, g):
+                return x
+
+    for x in (c0, *near_cands):
+        if _is_clear_sorted(x, span_src, alloc_starts, alloc_ivs, 0.05):
+            return x
     return c0
 
 
@@ -1553,12 +1565,12 @@ def plan_video_cuts(
                 span_src = (cf / TARGET_FPS) * 1.16
                 st_j = _resolve_non_close_start(
                     sp["pool_starts"][j], span_src, src_dur, alloc_starts, alloc_ivs,
-                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.5, 0.05),
+                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.55),
                 )
                 _insert_alloc_sorted(st_j, st_j + span_src, alloc_starts, alloc_ivs)
                 sp["resolved"][j] = st_j
 
-        # Pass 2: Điền các sub-cut tổng hợp bổ sung vào khoảng trống quanh cảnh đó (ưu tiên gap >= 3.6s -> 2.4s -> 1.5s -> 0.5s -> 0.05s)
+        # Pass 2: Điền các sub-cut tổng hợp bổ sung vào khoảng trống quanh cảnh đó (ưu tiên gap >= 3.6s -> 2.4s -> 1.5s -> 0.55s)
         for sp in seg_plans:
             for j in range(sp["n_declared"], len(sp["cfs"])):
                 cf = sp["cfs"][j]
@@ -1567,7 +1579,7 @@ def plan_video_cuts(
                 span_src = (cf / TARGET_FPS) * 1.16
                 st_j = _resolve_non_close_start(
                     sp["pool_starts"][j], span_src, src_dur, alloc_starts, alloc_ivs,
-                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.5, 0.05),
+                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.55),
                 )
                 _insert_alloc_sorted(st_j, st_j + span_src, alloc_starts, alloc_ivs)
                 sp["resolved"][j] = st_j

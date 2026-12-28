@@ -525,6 +525,8 @@ def main() -> int:
     ]
     if args.allow_legacy_shots:
         preflight_cmd.append("--allow-legacy-shots")
+    if args.reuse_drive_audio:
+        preflight_cmd.append("--allow-legacy-act-labels")
     if args.no_anti_cid:
         preflight_cmd.append("--no-anti-cid")
     if args.watermark and args.watermark.is_file():
