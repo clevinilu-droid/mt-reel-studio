@@ -25,6 +25,39 @@ def _spawn_bg_pull(drive_out: str, local_out: Path, name: str) -> subprocess.Pop
     return subprocess.Popen([sys.executable, "-u", "-c", code], cwd=str(ROOT), creationflags=_NO_WIN)
 
 
+def _spawn_bg_pre_tts(
+    rdir: Path,
+    drive_out: str,
+    out_name: str,
+    bgm_mode: str,
+    gemini_voice: str,
+    batch_segs: int,
+) -> subprocess.Popen:
+    """Làn 3.5 gối đầu: tiền tổng hợp Gemini 3.8 TTS local + đẩy Drive cho phần kế tiếp lúc GPU đang render."""
+    stem = Path(out_name).stem
+    bgm_plan = rdir / "bgm_plan.json"
+    code = (
+        "import subprocess, sys; from pathlib import Path; "
+        f"root = Path({repr(str(ROOT))}); rdir = Path({repr(str(rdir))}); "
+        f"cmd = [sys.executable, '-u', str(root / 'scripts' / 'render_review_video.py'), "
+        f"'--script-json', str(rdir / 'review_script.json'), '--out-dir', str(rdir), "
+        f"'--name', {repr(out_name)}, '--bgm-dir', str(root / 'branding' / 'bgm'), "
+        f"'--bgm-mode', {repr(bgm_mode)}, '--tts-engine', 'gemini', "
+        f"'--gemini-voice', {repr(gemini_voice)}, '--gemini-batch-segs', {repr(str(int(batch_segs)))}, '--tts-only']; "
+        f"bp = Path({repr(str(bgm_plan))}); "
+        "cmd += (['--bgm-plan-json', str(bp)] if bp.is_file() else []); "
+        "r = subprocess.run(cmd, cwd=str(root), creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0)); "
+        "sys.exit(0) if r.returncode == 42 else None; "
+        "sys.exit(r.returncode) if r.returncode != 0 else None; "
+        f"subprocess.run(['rclone', 'copy', str(rdir), {repr(drive_out)}, "
+        f"'--include', '{stem}.vi.m4a', '--include', '{stem}.vi.srt', '--include', '{stem}.voice.m4a', "
+        "'--include', 'tts_only_report.json', '--transfers', '4', '--drive-chunk-size', '64M', '--retries', '5'], "
+        "check=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))"
+    )
+    print(f"[LOOKAHEAD-PRE-TTS] Starting background Gemini TTS for {rdir.name} ({out_name}) ...", flush=True)
+    return subprocess.Popen([sys.executable, "-u", "-c", code], cwd=str(ROOT), creationflags=_NO_WIN)
+
+
 def _part_ready(sdir: Path, series: str, pt: str) -> bool:
     rdir = sdir / f"REVIEW_{pt}"
     if not (rdir / "review_script.json").is_file() or not (rdir / "clean_overlay_preview.png").is_file():
@@ -56,6 +89,10 @@ def main() -> int:
     ap.add_argument("--docker-image", default="")
     ap.add_argument("--max-dph", type=float, default=0.20)
     ap.add_argument("--vi-voice", default="Ngọc Huyền")
+    ap.add_argument("--tts-engine", choices=["gemini", "vieneu"], default="gemini")
+    ap.add_argument("--gemini-voice", default="auto")
+    ap.add_argument("--gemini-batch-segs", type=int, default=15)
+    ap.add_argument("--tts-fallback", choices=["vieneu", "error"], default="vieneu")
     ap.add_argument("--bgm-mode", default="auto")
     ap.add_argument("--idle-keep-max-sec", type=int, default=180)
     ap.add_argument("--reuse-instance", type=int, default=0)
@@ -72,6 +109,7 @@ def main() -> int:
     alt_host = str(args.alt_host or "")
     alt_port = int(args.alt_port or 0)
     bg_pulls: list[tuple[str, Path, subprocess.Popen]] = []
+    pre_tts_proc: tuple[str, subprocess.Popen] | None = None
 
     try:
         for idx, pt in enumerate(args.parts):
@@ -81,6 +119,12 @@ def main() -> int:
             if out_mp4.is_file() and out_mp4.stat().st_size > 5_000_000:
                 print(f"[BATCH-R3-SKIP] {pt} already done: {out_mp4}", flush=True)
                 continue
+
+            if pre_tts_proc is not None and pre_tts_proc[0] == pt:
+                if pre_tts_proc[1].poll() is None:
+                    print(f"[LOOKAHEAD-PRE-TTS] Waiting for {pt} local TTS to finish ...", flush=True)
+                pre_tts_proc[1].wait()
+                pre_tts_proc = None
 
             t_wait = time.time()
             while not _part_ready(sdir, args.series, pt):
@@ -109,6 +153,10 @@ def main() -> int:
                 "--local-out", str(rdir),
                 "--name", out_name,
                 "--vi-voice", args.vi_voice,
+                "--tts-engine", args.tts_engine,
+                "--gemini-voice", args.gemini_voice,
+                "--gemini-batch-segs", str(int(args.gemini_batch_segs)),
+                "--tts-fallback", args.tts_fallback,
                 "--bgm-dir", str(ROOT / "branding" / "bgm"),
                 "--bgm-mode", args.bgm_mode,
                 "--watermark", str(ROOT / "branding" / "MT_Review_Watermark.png"),
@@ -142,11 +190,42 @@ def main() -> int:
                 bufsize=1,
                 creationflags=_NO_WIN,
             )
+            def _maybe_start_lookahead() -> None:
+                nonlocal pre_tts_proc
+                if args.tts_engine != "gemini" or pre_tts_proc is not None or idx + 1 >= len(args.parts):
+                    return
+                nxt = args.parts[idx + 1]
+                nrdir = sdir / f"REVIEW_{nxt}"
+                nname = f"{args.slug}_{nxt}_Review.mp4"
+                nstem = Path(nname).stem
+                if (nrdir / nname).is_file() and (nrdir / nname).stat().st_size > 5_000_000:
+                    return
+                if (nrdir / f"{nstem}.vi.m4a").is_file() and (nrdir / f"{nstem}.vi.m4a").stat().st_size > 100_000:
+                    return
+                if (nrdir / "review_script.json").is_file():
+                    pre_tts_proc = (
+                        nxt,
+                        _spawn_bg_pre_tts(
+                            nrdir,
+                            f"gdrive:MT-Video/projects/{args.series}/REVIEW_{nxt}",
+                            nname,
+                            args.bgm_mode,
+                            args.gemini_voice,
+                            int(args.gemini_batch_segs),
+                        ),
+                    )
+
+            stem_cur = Path(out_name).stem
+            if (rdir / f"{stem_cur}.vi.m4a").is_file() and (rdir / f"{stem_cur}.vi.m4a").stat().st_size > 100_000:
+                _maybe_start_lookahead()
+
             assert proc.stdout is not None
             new_ep: tuple[int, str, int, str, int] | None = None
             for line in proc.stdout:
                 ln = line.rstrip("\r\n")
                 print(ln, flush=True)
+                if any(tag in ln for tag in ("[LOCAL->DRIVE-AUDIO]", "[RUN-REVIEW]", "[TTS-FALLBACK]")):
+                    _maybe_start_lookahead()
                 m = re.search(
                     r"\[KEEP-GPU-ENDPOINT\]\s+instance=(\d+)\s+host=(\S+)\s+port=(\d+)(?:\s+alt_host=(\S+)\s+alt_port=(\d+))?",
                     ln,
@@ -199,6 +278,11 @@ def main() -> int:
                     p_pull.wait(timeout=1800)
             except Exception as exc:
                 print(f"[BATCH-R3-PULL-WARN] {pt}: {exc}", flush=True)
+        if pre_tts_proc is not None and pre_tts_proc[1].poll() is None:
+            try:
+                pre_tts_proc[1].terminate()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

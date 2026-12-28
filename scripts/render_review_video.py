@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -403,6 +404,10 @@ def synthesize_review_voice(
 # ---------------------------------------------------------------------------
 # Gemini 3.8 Flash TTS Engine (3-Voice Auto-Rotation + Multi-Key Pool + DP Split)
 # ---------------------------------------------------------------------------
+class GeminiQuotaExhaustedError(RuntimeError):
+    """Raised when all Gemini API keys exhaust quota/auth so callers can fall back cleanly."""
+
+
 GEMINI_ROTATION_VOICES: tuple[str, ...] = ("Sulafat", "Despina", "Aoede")
 GEMINI_VOICE_ALIASES: dict[str, str] = {
     "1": "Sulafat",
@@ -692,18 +697,20 @@ def synthesize_review_voice_gemini(
     env_file: Path | None = None,
     script_path: Path | None = None,
     out_name: str = "",
+    parallel_workers: int = 0,
 ) -> tuple[dict[int, np.ndarray], set[int], str]:
-    """Tổng hợp giọng Gemini 3.8 Flash TTS local (0đ GPU, đa key xoay vòng, cache từng câu, tự chia đôi khi lệch)."""
+    """Tổng hợp giọng Gemini 3.8 Flash TTS đa luồng song song theo số key (0đ GPU, cache nguyên tử từng câu, tự chia đôi khi lệch)."""
     import librosa
 
     chosen_voice = resolve_gemini_rotation_voice(gemini_voice, script_path=script_path, out_name=out_name)
     keys = _load_gemini_api_keys(env_file=env_file)
     if not keys:
-        raise RuntimeError("Không tìm thấy GEMINI_API_KEY* nào trong biến môi trường hoặc file .env!")
+        raise GeminiQuotaExhaustedError("[GEMINI-QUOTA-EXHAUSTED] Không tìm thấy GEMINI_API_KEY* nào trong env hoặc .env!")
 
     eff_cache = cache_dir if cache_dir is not None else (Path(tempfile.gettempdir()) / "mt_gemini_tts_cache")
     eff_cache.mkdir(parents=True, exist_ok=True)
-    print(f"[GEMINI-TTS] Model={gemini_model} | Voice={chosen_voice} (req={gemini_voice}) | Keys={len(keys)} (redacted) | Batch={batch_segs}", flush=True)
+    eff_workers = max(1, min(len(keys), 10)) if parallel_workers <= 0 else max(1, min(len(keys), int(parallel_workers)))
+    print(f"[GEMINI-TTS] Model={gemini_model} | Voice={chosen_voice} (req={gemini_voice}) | Keys={len(keys)} (redacted) | Workers={eff_workers} | Batch={batch_segs}", flush=True)
 
     def _cache_file(seg: dict[str, Any]) -> Path:
         sid = int(seg["id"])
@@ -734,27 +741,35 @@ def synthesize_review_voice_gemini(
     if not missing:
         return clips, set(), chosen_voice
 
-    last_req_ts: dict[int, float] = {}
+    pool_lock = threading.Lock()
+    next_free_ts: dict[int, float] = {}
     dead_keys: set[int] = set()
-    rr_idx = 0
+    key_401_retried: set[int] = set()
     total_reqs = 0
+    abort_evt = threading.Event()
     t0 = time.time()
 
     def _pick_key_and_wait() -> int:
-        nonlocal rr_idx
-        while True:
+        if abort_evt.is_set():
+            raise RuntimeError("Aborted by peer worker failure")
+        with pool_lock:
             live = [i for i in range(len(keys)) if i not in dead_keys]
             if not live:
-                raise RuntimeError(
-                    f"Hết sạch quota tất cả {len(keys)} Gemini API keys (đã hoàn tất {len(clips)}/{len(segments)} câu và lưu cache an toàn tại {eff_cache})."
+                raise GeminiQuotaExhaustedError(
+                    f"[GEMINI-QUOTA-EXHAUSTED] Hết quota tất cả {len(keys)} Gemini API keys (đã lưu cache an toàn {len(clips)}/{len(segments)} câu tại {eff_cache})."
                 )
-            # Chọn key có thời điểm dùng cũ nhất để tối đa tốc độ không đụng 3 RPM
-            best_ki = min(live, key=lambda i: last_req_ts.get(i, 0.0))
-            wait_s = 20.5 - (time.time() - last_req_ts.get(best_ki, 0.0))
-            if wait_s > 0:
-                time.sleep(min(wait_s, 21.0))
-            rr_idx += 1
-            return best_ki
+            now = time.time()
+            best_ki = min(live, key=lambda i: next_free_ts.get(i, 0.0))
+            slot_ts = max(now, next_free_ts.get(best_ki, 0.0))
+            next_free_ts[best_ki] = slot_ts + 21.0
+            sleep_s = slot_ts - now
+        if sleep_s > 0:
+            end_w = time.time() + sleep_s
+            while time.time() < end_w:
+                if abort_evt.is_set():
+                    raise RuntimeError("Aborted by peer worker failure")
+                time.sleep(min(0.5, max(0.05, end_w - time.time())))
+        return best_ki
 
     def _call_batch_api(grp: list[dict[str, Any]]) -> np.ndarray:
         nonlocal total_reqs
@@ -779,7 +794,6 @@ def synthesize_review_voice_gemini(
         while True:
             ki = _pick_key_and_wait()
             api_key = keys[ki]
-            last_req_ts[ki] = time.time()
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{gemini_model}:generateContent?key={api_key}"
             req = urllib.request.Request(
                 url,
@@ -790,7 +804,8 @@ def synthesize_review_voice_gemini(
             try:
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     res = json.loads(resp.read().decode("utf-8"))
-                total_reqs += 1
+                with pool_lock:
+                    total_reqs += 1
                 cand_parts = res["candidates"][0]["content"]["parts"]
                 audio_part = next(p for p in cand_parts if "inlineData" in p)
                 mime = str(audio_part["inlineData"].get("mimeType") or "")
@@ -815,27 +830,44 @@ def synthesize_review_voice_gemini(
                 if e.code == 429:
                     low_b = body.lower()
                     if "perday" in low_b or "per_day" in low_b or "daily" in low_b or "rpd" in low_b:
-                        print(f"  [GEMINI-KEY-EXHAUSTED] key_idx={ki} hit daily quota; disabling key for this run.", flush=True)
-                        dead_keys.add(ki)
+                        with pool_lock:
+                            if ki not in dead_keys:
+                                print(f"  [GEMINI-KEY-EXHAUSTED] key_idx={ki} hit daily quota; disabling key.", flush=True)
+                                dead_keys.add(ki)
                         continue
                     rate_retries += 1
                     if rate_retries >= max(3, len(keys)):
-                        dead_keys.add(ki)
+                        with pool_lock:
+                            dead_keys.add(ki)
                         rate_retries = 0
-                    time.sleep(3.0)
+                    time.sleep(2.5)
                     continue
                 if e.code in (401, 403):
-                    print(f"  [GEMINI-KEY-INVALID] key_idx={ki} HTTP {e.code}; disabling key.", flush=True)
-                    dead_keys.add(ki)
+                    with pool_lock:
+                        if e.code == 401 and ki not in key_401_retried:
+                            key_401_retried.add(ki)
+                            print(f"  [GEMINI-KEY-401-RETRY] key_idx={ki} transient 401; retrying once.", flush=True)
+                            retry_once = True
+                        else:
+                            if ki not in dead_keys:
+                                print(f"  [GEMINI-KEY-INVALID] key_idx={ki} HTTP {e.code}; disabling key.", flush=True)
+                                dead_keys.add(ki)
+                            retry_once = False
+                    if retry_once:
+                        time.sleep(2.0)
                     continue
                 if e.code in (500, 502, 503, 504):
                     rate_retries += 1
                     if rate_retries > 6:
-                        raise RuntimeError(f"Gemini TTS HTTP {e.code} persisted: {body[:300]}")
+                        raise GeminiQuotaExhaustedError(f"[GEMINI-QUOTA-EXHAUSTED] Gemini TTS HTTP {e.code} persisted: {body[:300]}")
                     time.sleep(min(15.0, 2.5 * rate_retries))
                     continue
                 raise RuntimeError(f"Gemini TTS HTTP {e.code} on key_idx={ki}: {body[:400]}")
+            except GeminiQuotaExhaustedError:
+                raise
             except Exception as exc:
+                if abort_evt.is_set():
+                    raise
                 msg = str(exc)
                 for kv in keys:
                     msg = msg.replace(kv, "[REDACTED]")
@@ -860,22 +892,40 @@ def synthesize_review_voice_gemini(
                 _synth_group_recursive(grp[:mid], depth + 1)
                 _synth_group_recursive(grp[mid:], depth + 1)
                 return
+        tid = threading.get_ident()
         for seg, sc in zip(grp, sub_clips):
             nc = _norm_clip(sc)
             cf = _cache_file(seg)
-            np.save(str(cf), nc)
-            clips[int(seg["id"])] = nc
+            tmp_cf = cf.with_name(f"{cf.stem}.tmp.{tid}.npy")
+            np.save(str(tmp_cf), nc)
+            os.replace(str(tmp_cf), str(cf))
+            with pool_lock:
+                clips[int(seg["id"])] = nc
 
     bs = max(1, min(20, int(batch_segs)))
     batches = [missing[i : i + bs] for i in range(0, len(missing), bs)]
-    for b_idx, grp in enumerate(batches, 1):
-        _synth_group_recursive(grp, depth=0)
-        print(
-            f"[GEMINI-TTS] Batch {b_idx}/{len(batches)} OK | Done {len(clips)}/{len(segments)} segs | Reqs={total_reqs} | Elapsed={time.time()-t0:.1f}s",
-            flush=True,
-        )
+    done_b = 0
+    with ThreadPoolExecutor(max_workers=eff_workers) as pool:
+        futs = [pool.submit(_synth_group_recursive, grp, 0) for grp in batches]
+        try:
+            for fut in as_completed(futs):
+                fut.result()
+                done_b += 1
+                with pool_lock:
+                    cur_done = len(clips)
+                    cur_reqs = total_reqs
+                    live_k = len(keys) - len(dead_keys)
+                print(
+                    f"[GEMINI-TTS] Batch done ({done_b}/{len(batches)}) | Segs {cur_done}/{len(segments)} | Reqs={cur_reqs} | LiveKeys={live_k} | Elapsed={time.time()-t0:.1f}s",
+                    flush=True,
+                )
+        except Exception:
+            abort_evt.set()
+            for f in futs:
+                f.cancel()
+            raise
 
-    print(f"[GEMINI-TTS-DONE] {len(clips)}/{len(segments)} segs in {time.time()-t0:.1f}s ({total_reqs} API reqs, voice={chosen_voice})", flush=True)
+    print(f"[GEMINI-TTS-DONE] {len(clips)}/{len(segments)} segs in {time.time()-t0:.1f}s ({total_reqs} API reqs, voice={chosen_voice}, workers={eff_workers})", flush=True)
     return clips, set(), chosen_voice
 
 
@@ -2703,15 +2753,19 @@ def main() -> int:
         args.out_dir.mkdir(parents=True, exist_ok=True)
         voice_label = args.vi_voice
         if args.tts_engine == "gemini":
-            clips, paired_next_ids, chosen_g = synthesize_review_voice_gemini(
-                segs,
-                gemini_voice=args.gemini_voice,
-                gemini_model=args.gemini_model,
-                cache_dir=args.out_dir / "_gemini_tts_cache",
-                batch_segs=int(args.gemini_batch_segs),
-                script_path=args.script_json,
-                out_name=args.name,
-            )
+            try:
+                clips, paired_next_ids, chosen_g = synthesize_review_voice_gemini(
+                    segs,
+                    gemini_voice=args.gemini_voice,
+                    gemini_model=args.gemini_model,
+                    cache_dir=args.out_dir / "_gemini_tts_cache",
+                    batch_segs=int(args.gemini_batch_segs),
+                    script_path=args.script_json,
+                    out_name=args.name,
+                )
+            except GeminiQuotaExhaustedError as qe:
+                print(str(qe), file=sys.stderr, flush=True)
+                return 42
             voice_label = f"gemini:{chosen_g}"
         else:
             clips, paired_next_ids = synthesize_review_voice(

@@ -240,23 +240,42 @@ def _run_on_instance(
     print("[SETUP-SYS] Checking ffmpeg + h264_nvenc + rclone ...", flush=True)
     _ssh_run(endpoints, sys_cmd, timeout=420, tries=3)
 
-    py_cmd = (
-        "if python3 -c 'import torch, vieneu, librosa, soundfile, PIL, PyNvVideoCodec; "
-        "v_nvc = tuple(int(x) for x in getattr(PyNvVideoCodec, \"__version__\", \"0.0\").split(\".\")[:2]); "
-        "assert torch.cuda.is_available() and v_nvc >= (3, 0)' 2>/dev/null; then "
-        "  echo PY_PKGS_OK; "
-        "else "
-        "  PY_TAG=$(python3 -c 'import sys; print(f\"cp{sys.version_info.major}{sys.version_info.minor}\")') && "
-        "  mkdir -p /tmp/wheels_cu124 && "
-        "  (rclone copy gdrive:MT-Video/_models/wheels_cu124 /tmp/wheels_cu124 --include \"*${PY_TAG}*\" --include '*none-any*' --include '*abi3*' --include 'nvidia_*' --transfers 8 2>/dev/null || true) && "
-        "  rm -f /tmp/wheels_cu124/pynvvideocodec-2.*.whl && "
-        "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 'torch>=2.10.0' torchvision torchaudio && "
-        "  (uv pip install --system --break-system-packages -q --no-index --find-links /tmp/wheels_cu124 'PyNvVideoCodec>=3.0.0' 2>/dev/null || true) && "
-        "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 vieneu librosa soundfile pillow transformers huggingface_hub 'PyNvVideoCodec>=3.0.0' && "
-        "  rm -rf /tmp/wheels_cu124 && "
-        "  python3 -c 'import torch, vieneu, librosa, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
-        "fi" + ("" if args.reuse_drive_audio else " && " + VIENEU_FAST_SYNC_SH)
-    )
+    if args.reuse_drive_audio:
+        py_cmd = (
+            "if python3 -c 'import torch, PIL, PyNvVideoCodec; "
+            "v_nvc = tuple(int(x) for x in getattr(PyNvVideoCodec, \"__version__\", \"0.0\").split(\".\")[:2]); "
+            "assert torch.cuda.is_available() and v_nvc >= (3, 0)' 2>/dev/null; then "
+            "  echo PY_PKGS_OK_REUSE; "
+            "else "
+            "  PY_TAG=$(python3 -c 'import sys; print(f\"cp{sys.version_info.major}{sys.version_info.minor}\")') && "
+            "  mkdir -p /tmp/wheels_cu124 && "
+            "  (rclone copy gdrive:MT-Video/_models/wheels_cu124 /tmp/wheels_cu124 --include \"*${PY_TAG}*\" --include '*none-any*' --include '*abi3*' --include 'nvidia_*' --transfers 8 2>/dev/null || true) && "
+            "  rm -f /tmp/wheels_cu124/pynvvideocodec-2.*.whl && "
+            "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 'torch>=2.10.0' torchvision torchaudio && "
+            "  (uv pip install --system --break-system-packages -q --no-index --find-links /tmp/wheels_cu124 'PyNvVideoCodec>=3.0.0' 2>/dev/null || true) && "
+            "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 pillow 'PyNvVideoCodec>=3.0.0' && "
+            "  rm -rf /tmp/wheels_cu124 && "
+            "  python3 -c 'import torch, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED_REUSE TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
+            "fi"
+        )
+    else:
+        py_cmd = (
+            "if python3 -c 'import torch, vieneu, librosa, soundfile, PIL, PyNvVideoCodec; "
+            "v_nvc = tuple(int(x) for x in getattr(PyNvVideoCodec, \"__version__\", \"0.0\").split(\".\")[:2]); "
+            "assert torch.cuda.is_available() and v_nvc >= (3, 0)' 2>/dev/null; then "
+            "  echo PY_PKGS_OK; "
+            "else "
+            "  PY_TAG=$(python3 -c 'import sys; print(f\"cp{sys.version_info.major}{sys.version_info.minor}\")') && "
+            "  mkdir -p /tmp/wheels_cu124 && "
+            "  (rclone copy gdrive:MT-Video/_models/wheels_cu124 /tmp/wheels_cu124 --include \"*${PY_TAG}*\" --include '*none-any*' --include '*abi3*' --include 'nvidia_*' --transfers 8 2>/dev/null || true) && "
+            "  rm -f /tmp/wheels_cu124/pynvvideocodec-2.*.whl && "
+            "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 'torch>=2.10.0' torchvision torchaudio && "
+            "  (uv pip install --system --break-system-packages -q --no-index --find-links /tmp/wheels_cu124 'PyNvVideoCodec>=3.0.0' 2>/dev/null || true) && "
+            "  uv pip install --system --break-system-packages -q --find-links /tmp/wheels_cu124 vieneu librosa soundfile pillow transformers huggingface_hub 'PyNvVideoCodec>=3.0.0' && "
+            "  rm -rf /tmp/wheels_cu124 && "
+            "  python3 -c 'import torch, vieneu, librosa, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
+            "fi && " + VIENEU_FAST_SYNC_SH
+        )
     print("[SETUP-PY]", _ssh_run(endpoints, py_cmd, timeout=480, tries=3).strip(), flush=True)
 
     # Kiểm tra NVMe cache trên GPU; nếu chưa có thì để render_review_video.py tải nền song song lúc chạy VieNeu-TTS
@@ -394,6 +413,7 @@ def main() -> int:
     ap.add_argument("--gemini-voice", default="auto", help="auto (luan phien Sulafat/Despina/Aoede) hoac Sulafat|Despina|Aoede|Kore|1|2|3")
     ap.add_argument("--gemini-model", default="gemini-3.8-flash-tts")
     ap.add_argument("--gemini-batch-segs", type=int, default=15)
+    ap.add_argument("--tts-fallback", choices=["vieneu", "error"], default="vieneu", help="vieneu (tu chuyen tron phan sang VieNeu Ngoc Huyen tren GPU khi het RPD Gemini) | error")
     ap.add_argument("--force-tts", action="store_true", help="Tong hop lai audio Gemini TTS ngay ca khi local da co .vi.m4a")
     ap.add_argument("--force", action="store_true", help="Render lai ngay ca khi local da co file .mp4")
     args = ap.parse_args()
@@ -428,6 +448,7 @@ def main() -> int:
         stem = Path(args.name).stem
         local_m4a = args.local_out / f"{stem}.vi.m4a"
         local_srt = args.local_out / f"{stem}.vi.srt"
+        need_upload_audio = True
         if args.force_tts or not (local_m4a.is_file() and local_m4a.stat().st_size > 100_000 and local_srt.is_file() and local_srt.stat().st_size > 500):
             tts_cmd = [
                 sys.executable, "-u", str(ROOT / "scripts" / "render_review_video.py"),
@@ -447,27 +468,33 @@ def main() -> int:
             if args.bgm_plan_json and args.bgm_plan_json.is_file():
                 tts_cmd += ["--bgm-plan-json", str(args.bgm_plan_json)]
             print("[LOCAL-GEMINI-TTS] Synthesizing emotional voice locally (0d GPU, API keys stay on Windows)...", flush=True)
-            subprocess.run(tts_cmd, check=True, cwd=str(ROOT), creationflags=_NO_WIN)
+            res_tts = subprocess.run(tts_cmd, check=False, cwd=str(ROOT), creationflags=_NO_WIN)
+            if res_tts.returncode == 42 and args.tts_fallback == "vieneu":
+                print("[TTS-FALLBACK] Gemini API het quota RPD -> chuyen tron 100% phan nay sang VieNeu-TTS (Ngoc Huyen) tren GPU Vast (dong nhat 1 giong, 0s dung day chuyen)!", flush=True)
+                need_upload_audio = False
+            elif res_tts.returncode != 0:
+                raise RuntimeError(f"Local Gemini TTS failed (rc={res_tts.returncode})")
         else:
             print(f"[LOCAL-GEMINI-TTS] Reusing existing local audio: {local_m4a.name}", flush=True)
-        print(f"[LOCAL->DRIVE-AUDIO] Uploading {stem}.vi.m4a / .vi.srt / .voice.m4a to {args.drive_out} ...", flush=True)
-        subprocess.run(
-            [
-                "rclone", "copy", str(args.local_out), args.drive_out,
-                "--include", f"{stem}.vi.m4a", "--include", f"{stem}.vi.srt", "--include", f"{stem}.voice.m4a",
-                "--include", "tts_only_report.json",
-                "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "5",
-            ],
-            check=True,
-            creationflags=_NO_WIN,
-        )
-        args.reuse_drive_audio = True
-        tts_rep_p = args.local_out / "tts_only_report.json"
-        if tts_rep_p.is_file():
-            try:
-                args.vi_voice = str(json.loads(tts_rep_p.read_text(encoding="utf-8")).get("voice") or args.vi_voice)
-            except Exception:
-                pass
+        if need_upload_audio:
+            print(f"[LOCAL->DRIVE-AUDIO] Uploading {stem}.vi.m4a / .vi.srt / .voice.m4a to {args.drive_out} ...", flush=True)
+            subprocess.run(
+                [
+                    "rclone", "copy", str(args.local_out), args.drive_out,
+                    "--include", f"{stem}.vi.m4a", "--include", f"{stem}.vi.srt", "--include", f"{stem}.voice.m4a",
+                    "--include", "tts_only_report.json",
+                    "--transfers", "4", "--drive-chunk-size", "64M", "--retries", "5",
+                ],
+                check=True,
+                creationflags=_NO_WIN,
+            )
+            args.reuse_drive_audio = True
+            tts_rep_p = args.local_out / "tts_only_report.json"
+            if tts_rep_p.is_file():
+                try:
+                    args.vi_voice = str(json.loads(tts_rep_p.read_text(encoding="utf-8")).get("voice") or args.vi_voice)
+                except Exception:
+                    pass
 
     lock_f = args.local_out / ".r3_render.lock"
     if lock_f.is_file():
