@@ -212,6 +212,7 @@ def merge_parts(
     log: Callable[[str], None] = print,
     review_mode: bool = False,
     sync_meta_only: bool = False,
+    bg_upload: bool = False,
 ) -> dict[str, Any]:
     clean_parts = [p.strip().upper() for p in parts if p.strip()]
     if len(clean_parts) < 2:
@@ -312,6 +313,20 @@ def merge_parts(
                 check=True,
                 creationflags=_NO_WIN,
             )
+        elif bg_upload:
+            log(f"Đang tách luồng chạy ngầm backup Drive -> {remote_out} (trả file local ngay lập tức)...")
+            report["uploaded_drive"] = "background"
+            (out_dir / "merge_report.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n"
+            )
+            subprocess.Popen(
+                [
+                    "rclone", "copy", str(out_dir), remote_out,
+                    "--exclude", "concat_list.txt",
+                    "--drive-chunk-size", "128M", "--buffer-size", "64M", "--transfers", "4",
+                ],
+                creationflags=_NO_WIN,
+            )
         else:
             log(f"Đang đồng bộ thành phẩm gộp lên {remote_out} ...")
             subprocess.run(
@@ -339,6 +354,7 @@ def main() -> int:
     ap.add_argument("--slug", default="", help="Slug tên file thành phẩm")
     ap.add_argument("--upload-drive", action="store_true", help="Tự đồng bộ kết quả lên Google Drive")
     ap.add_argument("--sync-meta-only", action="store_true", help="Chỉ đồng bộ file nhẹ (.vi.srt, chapters.txt, youtube_review_vi.txt, merge_report.json) lên Drive, bỏ qua .mp4")
+    ap.add_argument("--bg-upload", action="store_true", help="Tách chạy ngầm upload Drive để trả file local ngay lập tức (~1-2 phút)")
     ap.add_argument("--review", action="store_true", help="Gộp các phần Review (REVIEW_P1 .. REVIEW_P12 -> REVIEW_FULL_*)")
     args = ap.parse_args()
 
@@ -350,6 +366,7 @@ def main() -> int:
         upload_drive=args.upload_drive,
         review_mode=args.review,
         sync_meta_only=args.sync_meta_only,
+        bg_upload=args.bg_upload,
     )
     return 0
 
