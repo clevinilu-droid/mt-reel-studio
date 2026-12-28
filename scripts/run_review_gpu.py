@@ -21,11 +21,14 @@ from pathlib import Path
 from vast_guard import VAST_EXE, _is_dual_nvenc, _load_gpu_notes, blacklist_offer, destroy_instance, find_gpu_offers, get_vast_key, list_instances
 from vast_ssh import (
     NO_WIN as _NO_WIN,
+    VIENEU_FAST_SYNC_SH,
+    cache_key_from_drive_path,
     find_rclone_conf,
     is_bad_nvenc_error,
     is_ssh_boot_error,
     mk_scp as _mk_scp,
     mk_ssh as _mk_ssh,
+    push_bundle_if_changed,
     push_file_if_changed as _push_file_if_changed,
     push_file_stream as _push_file,
     remote_file_sizes as _remote_file_sizes,
@@ -253,57 +256,60 @@ def _run_on_instance(
         "  rm -rf /tmp/wheels_cu124 && "
         "  python3 -c 'import torch, vieneu, librosa, PIL, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"PY_PKGS_VERIFIED TORCH=\" + torch.__version__ + \" PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"?\"))'; "
         "fi && "
-        "mkdir -p /root/.cache/huggingface/hub && "
-        "(if [ -z \"$(ls -A /root/.cache/huggingface/hub 2>/dev/null)\" ]; then rclone copy gdrive:MT-Video/_models/VieNeu-TTS /root/.cache/huggingface/hub --transfers 8 2>/dev/null || true; fi)"
+        + VIENEU_FAST_SYNC_SH
     )
     print("[SETUP-PY]", _ssh_run(endpoints, py_cmd, timeout=480, tries=3).strip(), flush=True)
 
-    # Kéo source_norm.mp4 trực tiếp từ Drive nếu trên GPU chưa có hoặc là của phần khác
-    prev_src = _ssh_run(endpoints, "cat /workspace/run/source_norm.src 2>/dev/null || true", timeout=15, tries=2).strip()
-    src_chk = _ssh_run(endpoints, "stat -c%s /workspace/run/source_norm.mp4 2>/dev/null || echo 0", timeout=20, tries=2).strip()
-    if prev_src == args.drive_source and src_chk.isdigit() and int(src_chk) > 50 * 1024 * 1024:
-        print(f"[CACHE-HIT] Reusing existing /workspace/run/source_norm.mp4 ({int(src_chk)/1e9:.2f} GB)", flush=True)
+    # Kiểm tra NVMe cache trên GPU; nếu chưa có thì để render_review_video.py tải nền song song lúc chạy VieNeu-TTS
+    ckey = cache_key_from_drive_path(args.drive_source)
+    cache_mp4 = f"/workspace/cache_norm/{ckey}/source_norm.mp4"
+    cache_chk_sh = (
+        f"PREV=$(cat /workspace/run/source_norm.src 2>/dev/null || true); "
+        f"SZ=$(stat -c%s /workspace/run/source_norm.mp4 2>/dev/null || echo 0); "
+        f"CSZ=$(stat -c%s '{cache_mp4}' 2>/dev/null || echo 0); "
+        f"if [ \"$PREV\" = '{args.drive_source}' ] && [ \"$SZ\" -gt 52428800 ]; then "
+        f"  echo HIT_RUN:$SZ; "
+        f"elif [ \"$CSZ\" -gt 52428800 ]; then "
+        f"  ln -f '{cache_mp4}' /workspace/run/source_norm.mp4 && printf '%s\\n' '{args.drive_source}' > /workspace/run/source_norm.src && echo HIT_NVME:$CSZ; "
+        f"else "
+        f"  rm -f /workspace/run/source_norm.mp4 /workspace/run/source_norm.src && echo MISS; "
+        f"fi"
+    )
+    cache_status = _ssh_run(endpoints, cache_chk_sh, timeout=20, tries=2).strip().splitlines()[-1]
+    parallel_dl_flags = ""
+    if cache_status.startswith("HIT_RUN:"):
+        sz_b = int(cache_status.split(":", 1)[1] or 0)
+        print(f"[CACHE-HIT] Reusing existing /workspace/run/source_norm.mp4 ({sz_b / 1e9:.2f} GB)", flush=True)
+    elif cache_status.startswith("HIT_NVME:"):
+        sz_b = int(cache_status.split(":", 1)[1] or 0)
+        print(f"[NVME-CACHE-HIT] Reusing {cache_mp4} ({sz_b / 1e9:.2f} GB, 0.0s download!)", flush=True)
     else:
-        _ssh_run(endpoints, "rm -f /workspace/run/source_norm.mp4 /workspace/run/source_norm.src", timeout=15, tries=2)
-        print(f"[DRIVE->GPU] Pulling {args.drive_source} ...", flush=True)
-        _ssh_run(
-            endpoints,
-            f"rclone copyto '{args.drive_source}' '/workspace/run/source_norm.mp4' --transfers 8 --drive-chunk-size 128M --buffer-size 64M --retries 5",
-            timeout=600,
-        )
-        _ssh_pipe_secret(endpoints, args.drive_source + "\n", "/workspace/run/source_norm.src")
+        print(f"[PARALLEL-DL] Will download {args.drive_source} in background during VieNeu-TTS", flush=True)
+        parallel_dl_flags = f" --drive-source '{args.drive_source}' --nvme-cache-path '{cache_mp4}'"
 
-    _push_file(endpoints, ROOT / "scripts" / "render_review_video.py", "/workspace/scripts/render_review_video.py")
-    _push_file(endpoints, args.script_json, "/workspace/run/review_script.json")
-
+    # Gom toàn bộ scripts + assets tĩnh/riêng vào 1 luồng tar.gz qua 1 lệnh SSH duy nhất
     bgm_mp3s = sorted(args.bgm_dir.glob("*.mp3")) if (args.bgm_dir is not None and args.bgm_dir.is_dir()) else []
-    static_remote_paths = [
-        "/workspace/branding/bgm.mp3",
-        "/workspace/branding/watermark.png",
-        "/workspace/branding/arialbd.ttf",
-        *(f"/workspace/branding/bgm/{mp3_p.name}" for mp3_p in bgm_mp3s),
+    bundle_items: list[tuple[Path, str]] = [
+        (ROOT / "scripts" / "render_review_video.py", "/workspace/scripts/render_review_video.py"),
+        (args.script_json, "/workspace/run/review_script.json"),
+        (args.bgm, "/workspace/branding/bgm.mp3"),
+        *((mp3_p, f"/workspace/branding/bgm/{mp3_p.name}") for mp3_p in bgm_mp3s),
+        (args.watermark, "/workspace/branding/watermark.png"),
+        (args.font, "/workspace/branding/arialbd.ttf"),
     ]
-    remote_sizes = _remote_file_sizes(endpoints, static_remote_paths)
-
-    _push_file_if_changed(endpoints, args.bgm, "/workspace/branding/bgm.mp3", remote_sizes)
-    if bgm_mp3s:
-        _ssh_run(endpoints, "mkdir -p /workspace/branding/bgm", timeout=15, tries=2)
-        for mp3_p in bgm_mp3s:
-            _push_file_if_changed(endpoints, mp3_p, f"/workspace/branding/bgm/{mp3_p.name}", remote_sizes)
-    _push_file_if_changed(endpoints, args.watermark, "/workspace/branding/watermark.png", remote_sizes)
-    _push_file_if_changed(endpoints, args.font, "/workspace/branding/arialbd.ttf", remote_sizes)
-
     clone_flag = ""
     if args.clone_ref_wav is not None and args.clone_ref_wav.is_file():
-        _push_file(endpoints, args.clone_ref_wav, "/workspace/run/clone_ref.wav")
+        bundle_items.append((args.clone_ref_wav, "/workspace/run/clone_ref.wav"))
         clone_flag = " --clone-ref-wav /workspace/run/clone_ref.wav"
 
     bgm_plan_flag = ""
     if args.bgm_plan_json is not None and args.bgm_plan_json.is_file():
-        _push_file(endpoints, args.bgm_plan_json, "/workspace/run/bgm_plan.json")
+        bundle_items.append((args.bgm_plan_json, "/workspace/run/bgm_plan.json"))
         bgm_plan_flag = " --bgm-plan-json /workspace/run/bgm_plan.json"
     else:
         _ssh_run(endpoints, "rm -f /workspace/run/bgm_plan.json", timeout=15, tries=2)
+
+    push_bundle_if_changed(endpoints, bundle_items)
 
     run_cmd = (
         f"python3 -u /workspace/scripts/render_review_video.py "
@@ -320,7 +326,8 @@ def _run_on_instance(
         f"--crop-y {int(args.crop_y)} "
         f"--crop-top-h {int(args.crop_top_h)} "
         f"--workers {int(args.workers)} "
-        f"--render-backend '{args.render_backend}'{clone_flag}{bgm_plan_flag}"
+        f"--render-backend '{args.render_backend}'{parallel_dl_flags}{clone_flag}{bgm_plan_flag} && "
+        f"printf '%s\\n' '{args.drive_source}' > /workspace/run/source_norm.src"
     )
     print("[RUN-REVIEW] Rendering on Vast GPU (detached anti-drop SSH) ...", flush=True)
     _run_detached_with_live_log(endpoints, "review_render", run_cmd, poll_sec=12, max_wall_sec=3600)

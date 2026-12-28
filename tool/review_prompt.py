@@ -141,8 +141,8 @@ def build_review_prompt(
         parts_space = " ".join(parts_list)
         parts_comma = ",".join(parts_list)
         merge_step = (
-            f'Chạy `scripts/merge_parts.py --review --series "{series_name}" --parts "{parts_comma}" --slug "{base_slug}" --upload-drive` '
-            f'CHỈ SAU KHI cả {len(parts_list)} phần lẻ đã render & đạt QC xong xuôi — xuất bản Full lossless vào `{out_dir_rel}/{out_mp4_name}` + `.vi.srt` + `chapters.txt` và đồng bộ lên Google Drive (TUYỆT ĐỐI GIỮ NGUYÊN toàn bộ thư mục/video `REVIEW_<P>` lẻ).'
+            f'Chạy `scripts/merge_parts.py --review --series "{series_name}" --parts "{parts_comma}" --slug "{base_slug}" --upload-drive --sync-meta-only` '
+            f'CHỈ SAU KHI cả {len(parts_list)} phần lẻ đã render & đạt QC xong xuôi — xuất bản Full lossless vào `{out_dir_rel}/{out_mp4_name}` + `.vi.srt` + `chapters.txt` và đồng bộ riêng file nhẹ (`.vi.srt`, `chapters.txt`, `youtube_review_vi.txt`, `merge_report.json`) lên Google Drive trong vài giây (giữ `.mp4` gộp trên `D:` để up tay Studio, KHÔNG upload ngược cục `8–16 GB` từ mạng nhà trừ khi `SERIES_BRIEF.md` yêu cầu rõ; TUYỆT ĐỐI GIỮ NGUYÊN toàn bộ thư mục/video `REVIEW_<P>` lẻ).'
             if merge_all
             else f'DỪNG ở bước hoàn tất & đồng bộ đủ {len(parts_list)} phần lẻ (`REVIEW_<P>`); KHÔNG chạy gộp ngay để người dùng tự kiểm tra từng phần rồi bấm **Gộp Review Full** trên giao diện làm bước sau cùng.'
         )
@@ -194,12 +194,13 @@ QUY TRÌNH CUỐN CHIẾU 4 LÀN SONG SONG (`[STAGE:R1]` → `[STAGE:R2]` → `[
      `.venv\\Scripts\\python.exe -u scripts\\run_review_batch_r1.py --series "{series_name}" --parts <missing_r1_space> --max-dph {max_dph} --wait-drive-tar 1800 --destroy-mode always`
    - Luôn đặt lịch `schedule` định kỳ (`300–600s`) kiểm tra log & `vast_guard.list_instances()` để `agy` không bị treo chờ thụ động trong lúc GPU #1 đang chạy nền.
 
-3. **`[STAGE:R2]` — Làn 3 (Viết kịch bản cuốn chiếu song song qua subagent `self`):**
-   - Để giữ sạch context khi cày dài, với MỖI phần `P` ngay khi đã có `zh_hardsub_raw.srt` + `grids/` (làm ngay từ `P1` trong lúc Làn 1 & Làn 2 đang bóc `P2..`!):
-     - Gọi subagent **`self`** (`Model="inherit"`) giao riêng 1 phần `P` đọc `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, toàn bộ `zh_hardsub_raw.srt` và `grids/` của phần `P`.
+3. **`[STAGE:R2]` — Làn 3 (Viết kịch bản cuốn chiếu song song qua Fan-out `2–3` subagent `self`):**
+   - **Tối ưu chống đói việc cho `GPU #2` (`R3`):** Làm `P1` trước để khóa cứng `HO_SO_NHAN_VAT.md` & `character_glossary.json`. Ngay sau khi `P1` xong Glossary và Làn 2 (`R1`) đã bóc xong nhiều phần tiếp theo, **gọi song song `2–3` subagent `self` (`Model="inherit"`)** viết đồng thời `review_script.json` + `bgm_plan.json` + `--dry-run-hud` vào từng thư mục độc lập `projects/{series_name}/REVIEW_<P>/` (mỗi subagent chỉ ghi riêng thư mục của phần mình, trả danh sách nhân vật/địa danh mới về Tổng đạo diễn gộp tuần tự vào `HO_SO_NHAN_VAT.md` & `character_glossary.json`; sau khi các phần liền kề xong, rà khớp câu dẫn chuyển phần `~10s` trước khi đưa vào hàng đợi `R3` để `GPU #2` luôn chạy 1 mạch không bị hủy `180s`).
+   - Với MỖI phần `P` ngay khi đã có `zh_hardsub_raw.srt` + `grids/`:
+     - Subagent **`self`** đọc `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, toàn bộ `zh_hardsub_raw.srt` và `grids/` của phần `P`.
      - Nếu là `P1` và đã có `projects/{series_name}/REVIEW_P1_TEST5M/review_script.json`, phải **kế thừa nguyên vẹn toàn bộ các câu mở đầu đã duyệt đó** (giữ nguyên Siêu Hook 30s đầu & đoạn mở mạch) rồi viết nối tiếp từ mốc timestamp cuối của bản test đến hết `P1`!
      - Từ `P2` trở đi: KHÔNG chào đầu hay tạm biệt lặp lại, nhưng **BẮT BUỘC mở đầu bằng 1 câu dẫn chuyển phần mượt mà** nối tiếp diễn biến cuối phần trước. Phần cuối cùng làm theo đúng chỉ dẫn trong `SERIES_BRIEF.md` (nếu `P12` chưa hết truyện mà đang ra `P13` thì kết mở đón `Phần 13`).
-     - Subagent cập nhật nhân vật/địa danh mới của phần `P` vào `HO_SO_NHAN_VAT.md` & `character_glossary.json` (lần lượt tránh ghi đè lẫn nhau), tạo `projects/{series_name}/REVIEW_<P>/review_script.json` + `bgm_plan.json`, và chạy bắt buộc:
+     - Subagent tạo `projects/{series_name}/REVIEW_<P>/review_script.json` + `bgm_plan.json`, và chạy bắt buộc:
        `.venv\\Scripts\\python.exe scripts\\render_review_video.py --script-json "projects/{series_name}/REVIEW_<P>/review_script.json" --watermark "branding/MT_Review_Watermark.png" --crop-y {crop_y} --crop-top-h {crop_top_h} --out-dir "projects/{series_name}/REVIEW_<P>" --dry-run-hud`
      - Chỉ công nhận phần `P` đạt R2 khi `short_coverage_segs == []`, `meta_act_ref_segs == []` và `dense_shot_chains == []`.
 

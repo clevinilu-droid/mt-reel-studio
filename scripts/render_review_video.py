@@ -1980,6 +1980,8 @@ def main() -> int:
 
     ap = argparse.ArgumentParser(description="Render Review Phim AI 16:9 v3 (Cach 2: giu nguyen khung doc 648x1080)")
     ap.add_argument("--source-video", type=Path, default=None)
+    ap.add_argument("--drive-source", default="", help="Duong dan rclone gdrive de tai nen source_norm.mp4 song song luc GPU chay VieNeu-TTS")
+    ap.add_argument("--nvme-cache-path", type=Path, default=None, help="Duong dan hardlink cache NVMe (vd /workspace/cache_norm/<key>/source_norm.mp4)")
     ap.add_argument("--script-json", type=Path, required=True)
     ap.add_argument("--bgm", type=Path, default=None)
     ap.add_argument("--bgm-dir", type=Path, default=None)
@@ -2080,35 +2082,85 @@ def main() -> int:
         print("[AUDIO-ONLY-COMPLETE]", json.dumps(audio_rep, ensure_ascii=False), flush=True)
         return 0
 
-    if not args.source_video or not args.source_video.is_file():
+    has_local_src = bool(args.source_video and args.source_video.is_file() and args.source_video.stat().st_size > 50_000_000)
+    use_parallel_dl = (not has_local_src) and bool(str(args.drive_source or "").strip()) and (not args.dry_run_hud) and (args.audio_only_sync_srt is None) and (args.remix_voice_file is None)
+    if not has_local_src and not use_parallel_dl:
         raise FileNotFoundError(f"Thiếu source-video hợp lệ: {args.source_video}")
+
+    bg_dl: subprocess.Popen | None = None
+    dl_tmp: Path | None = None
+    try:
+        if use_parallel_dl:
+            if args.source_video is None:
+                args.source_video = args.out_dir.parent / "source_norm.mp4"
+            args.source_video.parent.mkdir(parents=True, exist_ok=True)
+            dl_tmp = args.source_video.with_name(args.source_video.name + ".part")
+            dl_tmp.unlink(missing_ok=True)
+            print(f"[PARALLEL-DL] Downloading {args.drive_source} in background while GPU synthesizes VieNeu-TTS...", flush=True)
+            bg_dl = subprocess.Popen(
+                [
+                    "rclone", "copyto", str(args.drive_source).strip(), str(dl_tmp),
+                    "--transfers", "8", "--drive-chunk-size", "128M", "--buffer-size", "64M", "--retries", "5",
+                ],
+                creationflags=_NO_WIN,
+            )
+
+        clips, paired_next_ids = synthesize_review_voice(
+            segs,
+            args.vi_voice,
+            args.clone_ref_wav,
+            allow_cpu=args.allow_cpu,
+            group_max_segs=int(args.group_max_segs),
+            group_max_chars=int(args.group_max_chars),
+        )
+
+        loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
+        placed, total_dur, used_moods, span_report = build_review_audio(
+            segs,
+            clips,
+            args.bgm,
+            out_m4a,
+            out_srt,
+            bgm_dir=args.bgm_dir,
+            bgm_mode=args.bgm_mode,
+            bgm_plan=loaded_bgm_plan,
+            paired_next_ids=paired_next_ids,
+        )
+
+        if bg_dl is not None:
+            t_w = time.time()
+            rc_dl = bg_dl.wait()
+            bg_dl = None
+            assert dl_tmp is not None
+            if rc_dl != 0 or not dl_tmp.is_file() or dl_tmp.stat().st_size <= 50_000_000:
+                raise RuntimeError(f"Background rclone download of source_norm.mp4 failed (rc={rc_dl})")
+            dl_tmp.replace(args.source_video)
+            print(f"[PARALLEL-DL-DONE] Waited {time.time() - t_w:.1f}s after TTS/BGM ({args.source_video.stat().st_size / 1e9:.2f} GB)", flush=True)
+            if args.nvme_cache_path is not None:
+                try:
+                    free_b = shutil.disk_usage(args.source_video.parent).free
+                    if free_b >= 15 * (1024 ** 3):
+                        args.nvme_cache_path.parent.mkdir(parents=True, exist_ok=True)
+                        if args.nvme_cache_path.exists():
+                            args.nvme_cache_path.unlink(missing_ok=True)
+                        os.link(str(args.source_video), str(args.nvme_cache_path))
+                        print(f"[NVME-CACHE-SAVED] {args.nvme_cache_path}", flush=True)
+                except Exception as exc:
+                    print(f"[NVME-CACHE-WARN] {exc}", flush=True)
+            info = probe_video_info(args.source_video)
+    finally:
+        if bg_dl is not None and bg_dl.poll() is None:
+            bg_dl.terminate()
+            try:
+                bg_dl.wait(timeout=5)
+            except Exception:
+                bg_dl.kill()
 
     assert info is not None
     src_dur = float(info["duration"])
     crop_y = max(0, int(args.crop_y))
     crop_h = min(int(args.crop_top_h), int(info["height"]) - crop_y)
 
-    clips, paired_next_ids = synthesize_review_voice(
-        segs,
-        args.vi_voice,
-        args.clone_ref_wav,
-        allow_cpu=args.allow_cpu,
-        group_max_segs=int(args.group_max_segs),
-        group_max_chars=int(args.group_max_chars),
-    )
-
-    loaded_bgm_plan = json.loads(args.bgm_plan_json.read_text(encoding="utf-8")) if (args.bgm_plan_json and args.bgm_plan_json.is_file()) else None
-    placed, total_dur, used_moods, span_report = build_review_audio(
-        segs,
-        clips,
-        args.bgm,
-        out_m4a,
-        out_srt,
-        bgm_dir=args.bgm_dir,
-        bgm_mode=args.bgm_mode,
-        bgm_plan=loaded_bgm_plan,
-        paired_next_ids=paired_next_ids,
-    )
     cuts = plan_video_cuts(placed, total_dur, src_dur=src_dur, max_broll_s=2.80)
     chosen_backend = _resolve_render_backend(args.render_backend, args.allow_cpu)
     print(f"[RENDER-BACKEND] requested={args.render_backend} -> selected={chosen_backend}", flush=True)

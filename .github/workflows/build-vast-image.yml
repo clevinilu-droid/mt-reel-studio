@@ -8,6 +8,10 @@ on:
       - ".github/workflows/build-vast-image.yml"
   workflow_dispatch:
 
+concurrency:
+  group: build-vast-image-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
   packages: write

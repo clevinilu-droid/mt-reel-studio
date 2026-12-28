@@ -4,16 +4,36 @@ Tất cả lệnh subprocess trên Windows đều gắn `CREATE_NO_WINDOW` để
 """
 from __future__ import annotations
 
+import hashlib
+import io
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tarfile
 import time
 from pathlib import Path
 from typing import Callable
 
 NO_WIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+VIENEU_FAST_SYNC_SH = (
+    "if [ -d /root/.cache/huggingface/hub/models--pnnbao-ump--VieNeu-TTS-v3-Turbo ]; then "
+    "  echo VIENEU_CACHE_HIT; "
+    "else "
+    "  mkdir -p /root/.cache/huggingface/hub && "
+    "  (rclone cat gdrive:MT-Video/_models/VieNeu-TTS-v3.tar 2>/dev/null | tar -xf - -C /root/.cache/huggingface/hub 2>/dev/null || true); "
+    "  if [ -d /root/.cache/huggingface/hub/models--pnnbao-ump--VieNeu-TTS-v3-Turbo ]; then "
+    "    echo VIENEU_TAR_OK; "
+    "  else "
+    "    (rclone copy gdrive:MT-Video/_models/VieNeu-TTS /root/.cache/huggingface/hub --transfers 16 2>/dev/null || true); "
+    "    if [ -d /root/.cache/huggingface/hub/models--pnnbao-ump--VieNeu-TTS-v3-Turbo ]; then "
+    "      (tar -cf - -C /root/.cache/huggingface/hub . | rclone rcat gdrive:MT-Video/_models/VieNeu-TTS-v3.tar 2>/dev/null && echo VIENEU_TAR_CREATED || true); "
+    "    fi; "
+    "  fi; "
+    "fi"
+)
 
 _BAD_NVENC_PATTERNS = (
     "cannot load libnvidia-encode.so.1",
@@ -400,3 +420,88 @@ def sanitize_md_cell(text: str) -> str:
     """Làm sạch chuỗi trước khi chèn vào ô bảng Markdown."""
     s = re.sub(r"[\r\n]+", " ", str(text or "")).replace("|", "/")
     return re.sub(r"\s+", " ", s).strip()
+
+
+def cache_key_from_drive_path(drive_path: str) -> str:
+    """Sinh khóa cache NVMe nhất quán giữa R1/C1 và R3/C3 từ đường dẫn projects/<series>/<part>/."""
+    raw = str(drive_path or "").replace("\\", "/")
+    m = re.search(r"projects/([^/]+)/([^/]+)/", raw)
+    if m:
+        series, part = m.group(1), m.group(2).upper()
+        return re.sub(r"[^A-Za-z0-9._-]+", "_", f"{series}__{part}")
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def remote_sha256_map(endpoints: list[tuple[str, int]], remote_paths: list[str]) -> dict[str, str]:
+    """Lấy bảng {remote_path: sha256} của nhiều file tĩnh trên GPU trong 1 lệnh SSH duy nhất."""
+    if not remote_paths:
+        return {}
+    quoted = " ".join(shlex.quote(p) for p in remote_paths)
+    try:
+        out = ssh_run(endpoints, f"sha256sum {quoted} 2>/dev/null || true", timeout=30, tries=2)
+    except Exception:
+        return {}
+    hashes: dict[str, str] = {}
+    for ln in out.splitlines():
+        parts = ln.strip().split(None, 1)
+        if len(parts) == 2 and len(parts[0]) == 64:
+            rpath = parts[1].strip()
+            if rpath.startswith("*"):
+                rpath = rpath[1:]
+            hashes[rpath] = parts[0].lower()
+    return hashes
+
+
+def push_bundle_if_changed(endpoints: list[tuple[str, int]], items: list[tuple[Path, str]]) -> int:
+    """Đẩy toàn bộ scripts/assets thay đổi trong 1 luồng tar.gz qua 1 lệnh SSH duy nhất."""
+    valid_items: list[tuple[Path, str]] = [
+        (lp, rp.replace("\\", "/"))
+        for lp, rp in items
+        if lp is not None and lp.is_file() and str(rp or "").strip()
+    ]
+    if not valid_items:
+        return 0
+
+    local_hashes: dict[str, str] = {}
+    for lp, rp in valid_items:
+        h = hashlib.sha256()
+        with lp.open("rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        local_hashes[rp] = h.hexdigest().lower()
+
+    remote_hashes = remote_sha256_map(endpoints, [rp for _, rp in valid_items])
+    to_push = [(lp, rp) for lp, rp in valid_items if remote_hashes.get(rp) != local_hashes.get(rp)]
+
+    if not to_push:
+        print(f"[BUNDLE-CACHE-HIT] All {len(valid_items)} assets up-to-date", flush=True)
+        return 0
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
+        for lp, rp in to_push:
+            arcname = rp.lstrip("/")
+            tf.add(str(lp), arcname=arcname, recursive=False)
+    payload = buf.getvalue()
+    mb = len(payload) / (1024.0 * 1024.0)
+
+    last_err = ""
+    for a in range(4):
+        ep = endpoints[a % len(endpoints)]
+        try:
+            r = subprocess.run(
+                [*mk_ssh(ep), "tar -xzf - -C /"],
+                input=payload,
+                capture_output=True,
+                timeout=180,
+                creationflags=NO_WIN,
+            )
+            if r.returncode == 0:
+                print(f"[BUNDLE-PUSH] Pushed {len(to_push)}/{len(valid_items)} files ({mb:.2f} MB) in 1 SSH stream", flush=True)
+                return len(to_push)
+            err_txt = (r.stderr or r.stdout or b"").decode("utf-8", errors="replace").strip()[:200]
+            last_err = f"rc={r.returncode} {err_txt}"
+        except subprocess.TimeoutExpired:
+            last_err = "TimeoutExpired(180s)"
+        time.sleep(min(6, 2 * (a + 1)))
+    raise RuntimeError(f"Bundle SSH push failed ({len(to_push)} files): {last_err}")

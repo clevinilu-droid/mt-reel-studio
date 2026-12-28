@@ -73,6 +73,7 @@ class MergeRequest(BaseModel):
     slug: str = ""
     upload_drive: bool = True
     review_mode: bool = False
+    sync_meta_only: bool | None = None
 
 
 class ReviewDryRunRequest(BaseModel):
@@ -930,7 +931,14 @@ def list_series() -> dict[str, Any]:
     return {"series": items}
 
 
-def _merge_worker(series_name: str, parts: list[str], slug: str, upload_drive: bool, review_mode: bool = False) -> None:
+def _merge_worker(
+    series_name: str,
+    parts: list[str],
+    slug: str,
+    upload_drive: bool,
+    review_mode: bool = False,
+    sync_meta_only: bool = False,
+) -> None:
     def _log(msg: str) -> None:
         with _LOCK:
             _MERGE_STATE["message"] = msg
@@ -940,7 +948,15 @@ def _merge_worker(series_name: str, parts: list[str], slug: str, upload_drive: b
 
     try:
         from merge_parts import merge_parts
-        report = merge_parts(series_name, parts, out_slug=slug, upload_drive=upload_drive, log=_log, review_mode=review_mode)
+        report = merge_parts(
+            series_name,
+            parts,
+            out_slug=slug,
+            upload_drive=upload_drive,
+            log=_log,
+            review_mode=review_mode,
+            sync_meta_only=sync_meta_only,
+        )
         with _LOCK:
             _MERGE_STATE["status"] = "done"
             _MERGE_STATE["report"] = report
@@ -976,9 +992,14 @@ def start_merge_parts(req: MergeRequest) -> dict[str, Any]:
             "logs": [f"Bắt đầu gộp {series}: {', '.join(parts)}"],
             "report": None,
         })
-    t = threading.Thread(target=_merge_worker, args=(series, parts, slug_clean, req.upload_drive, bool(req.review_mode)), daemon=True)
+    eff_sync_meta = bool(req.review_mode) if req.sync_meta_only is None else bool(req.sync_meta_only)
+    t = threading.Thread(
+        target=_merge_worker,
+        args=(series, parts, slug_clean, req.upload_drive, bool(req.review_mode), eff_sync_meta),
+        daemon=True,
+    )
     t.start()
-    return {"ok": True, "series": series, "parts": parts, "review_mode": bool(req.review_mode)}
+    return {"ok": True, "series": series, "parts": parts, "review_mode": bool(req.review_mode), "sync_meta_only": eff_sync_meta}
 
 
 @app.post("/api/abort")

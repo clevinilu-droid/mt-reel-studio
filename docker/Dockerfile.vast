@@ -1,4 +1,4 @@
-# MT-Video Vast.ai Prebuilt Image (CUDA 13.2)
+# MT-Video Vast.ai Prebuilt Image (CUDA 13.2 + Pre-baked Public Models)
 # SẠCH 100%: Không chứa bất kỳ API key, token, .env, rclone.conf hay dữ liệu cá nhân nào.
 # Build trên cloud qua .github/workflows/build-vast-image.yml -> ghcr.io/<owner>/mt-reel-vast:cuda13.2
 FROM nvidia/cuda:13.2.1-cudnn-runtime-ubuntu24.04
@@ -38,6 +38,15 @@ RUN uv pip install --system --break-system-packages --no-cache \
     && python3 -c 'import glob, os, torch; sp=os.path.dirname(os.path.dirname(torch.__file__)); libs=[p for p in sorted(glob.glob(sp+"/nvidia/*/lib")) if "/conda/" not in p]; open("/etc/ld.so.conf.d/nvidia_pip.conf","w").write("\n".join(libs)+"\n") if libs else None' \
     && ldconfig \
     && python3 -c 'import torch, torchvision, torchaudio, vieneu, librosa, soundfile, PIL, cv2, yaml, rapidocr, PyNvVideoCodec, onnxruntime; print("BUILD_IMPORT_OK torch=" + torch.__version__ + " nvc=" + getattr(PyNvVideoCodec, "__version__", "?") + " ort=" + onnxruntime.__version__)'
+
+# 3. Pre-bake 4 bộ model công khai (0% secret) để mở GPU Vast.ai là chạy ngay (0s tải từ Drive)
+RUN mkdir -p /root/.cache/huggingface/hub /opt/bandit-v2-models /opt/silero-vad \
+    && python3 -c 'from huggingface_hub import snapshot_download; snapshot_download("pnnbao-ump/VieNeu-TTS-v3-Turbo"); snapshot_download("OpenMOSS-Team/MOSS-Audio-Tokenizer-Nano"); print("VIENEU_MODELS_BAKED")' \
+    && python3 -c 'from rapidocr import EngineType, LangDet, LangRec, ModelType, OCRVersion, RapidOCR; ocr = RapidOCR(params={"Global.use_cls": False, "Det.engine_type": EngineType.ONNXRUNTIME, "Det.ocr_version": OCRVersion.PPOCRV5, "Det.model_type": ModelType.SERVER, "Det.lang_type": LangDet.CH, "Rec.engine_type": EngineType.ONNXRUNTIME, "Rec.ocr_version": OCRVersion.PPOCRV5, "Rec.model_type": ModelType.SERVER, "Rec.lang_type": LangRec.CH, "EngineConfig.onnxruntime.use_cuda": False}); ocr._load_det_model(); ocr._load_rec_model(); print("PPOCRV5_MODELS_BAKED")' \
+    && curl -fsSL "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/Bandit/Bandit_v2/config_dnr_bandit_v2_mus64.yaml" -o /opt/bandit-v2-models/config_dnr_bandit_v2_mus64.yaml \
+    && curl -fsSL "https://huggingface.co/Politrees/UVR_resources/resolve/main/models/Bandit/Bandit_v2/checkpoint-multi_fixed.ckpt" -o /opt/bandit-v2-models/checkpoint-multi_fixed.ckpt \
+    && curl -fsSL "https://github.com/snakers4/silero-vad/raw/master/src/silero_vad/data/silero_vad.onnx" -o /opt/silero-vad/silero_vad.onnx \
+    && ls -lh /opt/bandit-v2-models /opt/silero-vad
 
 WORKDIR /workspace
 EXPOSE 22

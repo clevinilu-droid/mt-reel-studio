@@ -26,11 +26,14 @@ from pathlib import Path
 from vast_guard import blacklist_offer, destroy_instance, list_instances
 from vast_ssh import (
     NO_WIN as _NO_WIN,
+    VIENEU_FAST_SYNC_SH,
+    cache_key_from_drive_path,
     find_rclone_conf as _find_rclone_conf,
     is_bad_nvenc_error,
     launch_remote as _shared_launch_remote,
     mk_scp,
     mk_ssh as _shared_mk_ssh,
+    push_bundle_if_changed,
     ssh_pipe_secret as _ssh_pipe_secret,
     ssh_run as _shared_ssh_run,
     wait_remote as _shared_wait_remote,
@@ -286,13 +289,16 @@ def setup_remote_env(endpoints: list[tuple[str, int]], mode: str = "step5", need
             "print(\"PREP_PKGS_VERIFIED PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"3.0\") + \" ORT=\" + ort.__version__ + \" TORCH=\" + torch.__version__)'; "
             "fi && "
             "ROCR_MODELS=$(python3 -c 'import inspect, rapidocr, pathlib; print(pathlib.Path(inspect.getfile(rapidocr)).parent / \"models\")') && "
-            "mkdir -p \"$ROCR_MODELS\" && (rclone copy gdrive:MT-Video/_models/PP-OCRv5 \"$ROCR_MODELS\" --transfers 4 2>/dev/null || true)"
+            "mkdir -p \"$ROCR_MODELS\" && "
+            "(if ls \"$ROCR_MODELS\"/*PP-OCRv5*det* >/dev/null 2>&1; then echo PPOCRV5_CACHE_HIT; else rclone copy gdrive:MT-Video/_models/PP-OCRv5 \"$ROCR_MODELS\" --transfers 4 2>/dev/null || true; fi)"
             + (
                 ""
                 if review_prep
                 else (
-                    " && mkdir -p /opt/bandit-v2-models && (rclone copy gdrive:MT-Video/_models/BandIt_v2 /opt/bandit-v2-models --transfers 4 2>/dev/null || true) && "
-                    "mkdir -p /workspace/branding && (rclone copy gdrive:MT-Video/_models/silero_vad /workspace/branding --transfers 2 2>/dev/null || true)"
+                    " && mkdir -p /opt/bandit-v2-models && "
+                    "(if test -s /opt/bandit-v2-models/checkpoint-multi_fixed.ckpt; then echo BANDIT_CACHE_HIT; else rclone copy gdrive:MT-Video/_models/BandIt_v2 /opt/bandit-v2-models --transfers 4 2>/dev/null || true; fi) && "
+                    "mkdir -p /workspace/branding && "
+                    "(if test -s /workspace/branding/silero_vad.onnx -o -s /opt/silero-vad/silero_vad.onnx; then echo SILERO_CACHE_HIT; else rclone copy gdrive:MT-Video/_models/silero_vad /workspace/branding --transfers 2 2>/dev/null || true; fi)"
                 )
             )
         )
@@ -314,7 +320,7 @@ def setup_remote_env(endpoints: list[tuple[str, int]], mode: str = "step5", need
             "  rm -rf /tmp/wheels_cu124 && "
             "  python3 -c 'import torch, PyNvVideoCodec; assert torch.cuda.is_available(), \"CUDA_FALSE\"; print(\"STEP5_PKGS_VERIFIED PyNvVideoCodec=\" + getattr(PyNvVideoCodec, \"__version__\", \"3.0\") + \" TORCH=\" + torch.__version__)'; "
             "fi && "
-            "mkdir -p /root/.cache/huggingface/hub && (rclone copy gdrive:MT-Video/_models/VieNeu-TTS /root/.cache/huggingface/hub --transfers 8 2>/dev/null || true)"
+            + VIENEU_FAST_SYNC_SH
         )
         print("[STEP5-ENV]", ssh_run(endpoints, pkg_cmd, timeout=480).strip(), flush=True)
 
@@ -398,14 +404,17 @@ def run_prep_mode(
         ]
         if not skip_ocr:
             scripts_to_push.append("step3_vsf_ocr.py")
-    for script_name in scripts_to_push:
-        push_scp(endpoints, ROOT / "scripts" / script_name, f"/workspace/scripts/{script_name}")
+    bundle_items: list[tuple[Path, str]] = [
+        (ROOT / "scripts" / script_name, f"/workspace/scripts/{script_name}")
+        for script_name in scripts_to_push
+    ]
     if not review_prep:
         silero_local = ROOT / "branding" / "silero_vad.onnx"
         if silero_local.is_file():
-            push_scp(endpoints, silero_local, "/workspace/branding/silero_vad.onnx")
+            bundle_items.append((silero_local, "/workspace/branding/silero_vad.onnx"))
+    push_bundle_if_changed(endpoints, bundle_items)
 
-    for part in parts:
+    for idx_p, part in enumerate(parts):
         pl = part.lower()
         p_dir = series_dir / part
         src_candidates = (
@@ -551,6 +560,34 @@ def run_prep_mode(
                 f"python3 -u /workspace/scripts/prepare_step45_batches.py /workspace/run/{pl}/02/zh_master_synced.srt --video /workspace/run/{pl}/00/source_norm.mp4 --out-dir /workspace/run/{pl}/01/overlap_grids_meta --grid-dir /workspace/run/{pl}/01/overlap_grids"
             )
         launch_remote(endpoints, f"{pl}_prep", prep_cmd)
+
+        # Prefetch nền P_{k+1}.tar trong lúc GPU đang xử lý P_k (tiết kiệm thời gian chờ tải giữa các phần)
+        if idx_p + 1 < len(parts) and bridge_root:
+            next_part = parts[idx_p + 1]
+            next_pl = next_part.lower()
+            next_gd_tar = f"gdrive:MT-Video/Download/{series_dir.name}/{next_part}.tar"
+            prefetch_sh = (
+                f"if [ ! -d /workspace/run/{next_pl}/raw_dir ]; then "
+                f"  FREE_GB=$(df -BG /workspace | awk 'NR==2{{gsub(/G/,\"\",$4); print $4}}'); "
+                f"  if [ \"${{FREE_GB:-0}}\" -ge 20 ] && rclone lsf '{next_gd_tar}' >/dev/null 2>&1; then "
+                f"    mkdir -p /workspace/run/{next_pl} && "
+                f"    rm -rf /workspace/run/{next_pl}/raw_dir._tmp /workspace/run/{next_pl}/raw.tar.part && "
+                f"    setsid -f bash -c \""
+                f"      rclone copyto '{next_gd_tar}' '/workspace/run/{next_pl}/raw.tar.part' --transfers 8 --drive-chunk-size 128M --retries 5 && "
+                f"      mkdir -p /workspace/run/{next_pl}/raw_dir._tmp && "
+                f"      tar -xf /workspace/run/{next_pl}/raw.tar.part -C /workspace/run/{next_pl}/raw_dir._tmp && "
+                f"      mv /workspace/run/{next_pl}/raw_dir._tmp /workspace/run/{next_pl}/raw_dir && "
+                f"      rm -f /workspace/run/{next_pl}/raw.tar.part"
+                f"    \" </dev/null >/workspace/run/{next_pl}_prefetch.log 2>&1; "
+                f"  fi; "
+                f"fi"
+            )
+            try:
+                ssh_run(endpoints, prefetch_sh, timeout=30, tries=2)
+                print(f"[PREFETCH-NEXT] Checking/starting background prefetch for {next_part}.tar", flush=True)
+            except Exception:
+                pass
+
         wait_remote(endpoints, f"{pl}_prep", poll_sec=20)
 
         # Đẩy thẳng toàn bộ Bước 1-2-3 từ GPU lên thư mục dự án trên Google Drive (tốc độ datacenter)
@@ -624,7 +661,28 @@ def run_prep_mode(
             with tarfile.open(lc_tar, "r") as tf:
                 tf.extractall(p_dir / "02_buoc3_hardsub_va_am_thanh")
             lc_tar.unlink(missing_ok=True)
-        ssh_run(endpoints, f"rm -rf /workspace/run/{pl}")
+        # Giữ LRU cache NVMe /workspace/cache_norm/{ckey}/ để chuyển sang R3/C3 trên cùng máy ấm không phải tải lại
+        ckey = cache_key_from_drive_path(f"projects/{series_dir.name}/{part}/")
+        cache_save_sh = (
+            "mkdir -p /workspace/cache_norm && "
+            "while [ \"$(df -BG /workspace | awk 'NR==2{gsub(/G/,\"\",$4); print $4}')\" -lt 15 ]; do "
+            "  OLD=$(ls -1tr /workspace/cache_norm 2>/dev/null | head -n 1); "
+            "  [ -z \"$OLD\" ] && break; "
+            "  rm -rf \"/workspace/cache_norm/$OLD\"; "
+            "done; "
+            "FREE_GB=$(df -BG /workspace | awk 'NR==2{gsub(/G/,\"\",$4); print $4}'); "
+            f"if [ \"${{FREE_GB:-0}}\" -ge 12 ]; then "
+            f"  mkdir -p /workspace/cache_norm/{ckey} && "
+            f"  ([ -s /workspace/run/{pl}/00/source_norm.mp4 ] && mv -f /workspace/run/{pl}/00/source_norm.mp4 /workspace/cache_norm/{ckey}/source_norm.mp4 || true) && "
+            f"  ([ -s /workspace/run/{pl}/02/vocals_48k_mono.flac ] && mv -f /workspace/run/{pl}/02/vocals_48k_mono.flac /workspace/cache_norm/{ckey}/vocals_48k_mono.flac || true) && "
+            f"  ([ -s /workspace/run/{pl}/02/instrumental_48k.flac ] && mv -f /workspace/run/{pl}/02/instrumental_48k.flac /workspace/cache_norm/{ckey}/instrumental_48k.flac || true) && "
+            f"  echo CACHED_{ckey}; "
+            "fi; "
+            f"rm -rf /workspace/run/{pl}"
+        )
+        c_out = ssh_run(endpoints, cache_save_sh, timeout=60, tries=2).strip()
+        if f"CACHED_{ckey}" in c_out:
+            print(f"[NVME-CACHE-SAVED] /workspace/cache_norm/{ckey}/", flush=True)
         print(f"[PART-PREP-READY] {part} -> {p_dir}", flush=True)
 
 
@@ -642,12 +700,13 @@ def run_step5_mode(
     no_drive_mp4: bool = False,
 ) -> None:
     """Bước 5 trên GPU: VieNeu Ngọc Huyền + NeuTTS-2E emily Cách A + hevc_nvenc + watermark 15% + Drive-First."""
-    push_scp(endpoints, ROOT / "scripts" / "vast_step5_dub_and_render.py", "/workspace/scripts/vast_step5_dub_and_render.py")
-    push_scp(endpoints, ROOT / "scripts" / "neutts2e_batch.py", "/workspace/scripts/neutts2e_batch.py")
-    push_scp(endpoints, ROOT / "scripts" / "gpu_sharpen_blur_render.py", "/workspace/scripts/gpu_sharpen_blur_render.py")
-    wm_local = ROOT / "branding" / "MT_Reel_Strip_Watermark.png"
-    if wm_local.is_file():
-        push_scp(endpoints, wm_local, "/workspace/branding/MT_Reel_Strip_Watermark.png")
+    step5_bundle: list[tuple[Path, str]] = [
+        (ROOT / "scripts" / "vast_step5_dub_and_render.py", "/workspace/scripts/vast_step5_dub_and_render.py"),
+        (ROOT / "scripts" / "neutts2e_batch.py", "/workspace/scripts/neutts2e_batch.py"),
+        (ROOT / "scripts" / "gpu_sharpen_blur_render.py", "/workspace/scripts/gpu_sharpen_blur_render.py"),
+        (ROOT / "branding" / "MT_Reel_Strip_Watermark.png", "/workspace/branding/MT_Reel_Strip_Watermark.png"),
+    ]
+    push_bundle_if_changed(endpoints, step5_bundle)
 
     lang_list = [x.strip() for x in langs.split(",") if x.strip()]
     for part in parts:
@@ -657,8 +716,9 @@ def run_step5_mode(
         stem = f"{clean_slug}_{part}"
         ssh_run(endpoints, f"mkdir -p /workspace/run/{pl}/out /workspace/run/{pl}/step3")
 
+        part_bundle: list[tuple[Path, str]] = []
         blur_cfg_local = p_dir / "01_buoc2_nhan_vat_va_khung_blur" / "blur_config.json"
-        push_scp(endpoints, blur_cfg_local, f"/workspace/run/{pl}/blur_config.json")
+        part_bundle.append((blur_cfg_local, f"/workspace/run/{pl}/blur_config.json"))
         try:
             import json as _json
             _bcfg = _json.loads(blur_cfg_local.read_text(encoding="utf-8"))
@@ -667,45 +727,56 @@ def run_step5_mode(
                 if not _cp.is_absolute():
                     _cp = blur_cfg_local.parent / _cp
                 if _cp.is_file():
-                    push_scp(endpoints, _cp, f"/workspace/run/{pl}/{_cp.name}")
+                    part_bundle.append((_cp, f"/workspace/run/{pl}/{_cp.name}"))
         except Exception:
             pass
-        push_scp(endpoints, p_dir / "03_buoc4_ban_dich_da_ngon_ngu" / "role_lines.json", f"/workspace/run/{pl}/role_lines.json")
+        part_bundle.append((p_dir / "03_buoc4_ban_dich_da_ngon_ngu" / "role_lines.json", f"/workspace/run/{pl}/role_lines.json"))
         hb_events_local = p_dir / "02_buoc3_hardsub_va_am_thanh" / "hardsub_events.json"
         zh_raw_local = p_dir / "02_buoc3_hardsub_va_am_thanh" / "zh_hardsub_raw.srt"
         hb_flags = ""
         if hb_events_local.is_file():
-            push_scp(endpoints, hb_events_local, f"/workspace/run/{pl}/step3/hardsub_events.json")
+            part_bundle.append((hb_events_local, f"/workspace/run/{pl}/step3/hardsub_events.json"))
             hb_flags += f" --hardsub-events /workspace/run/{pl}/step3/hardsub_events.json"
         if zh_raw_local.is_file():
-            push_scp(endpoints, zh_raw_local, f"/workspace/run/{pl}/step3/zh_hardsub_raw.srt")
+            part_bundle.append((zh_raw_local, f"/workspace/run/{pl}/step3/zh_hardsub_raw.srt"))
             hb_flags += f" --hardsub-gate-srt /workspace/run/{pl}/step3/zh_hardsub_raw.srt"
+        push_bundle_if_changed(endpoints, part_bundle)
 
+        ckey = cache_key_from_drive_path(f"projects/{series_dir.name}/{part}/")
         gd_part = f"gdrive:MT-Video/projects/{series_dir.name}/{part}" if bridge_root else None
-        _gpu_pull_from_drive_or_push(
-            endpoints,
-            f"{gd_part}/02_buoc3_hardsub_va_am_thanh/vocals_48k_mono.flac" if gd_part else None,
-            p_dir / "02_buoc3_hardsub_va_am_thanh" / "vocals_48k_mono.flac",
-            f"/workspace/run/{pl}/step3/vocals_48k_mono.flac",
-            bridge_root,
-            f"{series_dir.name}/{pl}/vocals_48k_mono.flac",
-        )
-        _gpu_pull_from_drive_or_push(
-            endpoints,
-            f"{gd_part}/02_buoc3_hardsub_va_am_thanh/instrumental_48k.flac" if gd_part else None,
-            p_dir / "02_buoc3_hardsub_va_am_thanh" / "instrumental_48k.flac",
-            f"/workspace/run/{pl}/step3/instrumental_48k.flac",
-            bridge_root,
-            f"{series_dir.name}/{pl}/instrumental_48k.flac",
-        )
-        _gpu_pull_from_drive_or_push(
-            endpoints,
-            f"{gd_part}/00_buoc1_chuan_hoa/source_norm.mp4" if gd_part else None,
-            p_dir / "00_buoc1_chuan_hoa" / "source_norm.mp4",
-            f"/workspace/run/{pl}/source_norm.mp4",
-            bridge_root,
-            f"{series_dir.name}/{pl}/source_norm.mp4",
-        )
+        for fname, gd_sub, local_sub, remote_dst, br_sub in [
+            (
+                "vocals_48k_mono.flac",
+                f"{gd_part}/02_buoc3_hardsub_va_am_thanh/vocals_48k_mono.flac" if gd_part else None,
+                p_dir / "02_buoc3_hardsub_va_am_thanh" / "vocals_48k_mono.flac",
+                f"/workspace/run/{pl}/step3/vocals_48k_mono.flac",
+                f"{series_dir.name}/{pl}/vocals_48k_mono.flac",
+            ),
+            (
+                "instrumental_48k.flac",
+                f"{gd_part}/02_buoc3_hardsub_va_am_thanh/instrumental_48k.flac" if gd_part else None,
+                p_dir / "02_buoc3_hardsub_va_am_thanh" / "instrumental_48k.flac",
+                f"/workspace/run/{pl}/step3/instrumental_48k.flac",
+                f"{series_dir.name}/{pl}/instrumental_48k.flac",
+            ),
+            (
+                "source_norm.mp4",
+                f"{gd_part}/00_buoc1_chuan_hoa/source_norm.mp4" if gd_part else None,
+                p_dir / "00_buoc1_chuan_hoa" / "source_norm.mp4",
+                f"/workspace/run/{pl}/source_norm.mp4",
+                f"{series_dir.name}/{pl}/source_norm.mp4",
+            ),
+        ]:
+            cached_p = f"/workspace/cache_norm/{ckey}/{fname}"
+            hit = ssh_run(
+                endpoints,
+                f"test -s '{cached_p}' && ln -f '{cached_p}' '{remote_dst}' && echo HIT || echo MISS",
+                timeout=20, tries=2,
+            ).strip()
+            if "HIT" in hit:
+                print(f"[NVME-CACHE-HIT] {part}/{fname} (0.0s)", flush=True)
+            else:
+                _gpu_pull_from_drive_or_push(endpoints, gd_sub, local_sub, remote_dst, bridge_root, br_sub)
 
         rot_flag = "--no-rotate-copy" if no_rotate_copy else ""
         cmd = (
@@ -756,7 +827,28 @@ def run_step5_mode(
             rp_sub = f"/workspace/run/{pl}/out/subtitles/{stem}.{lg}.srt"
             if ssh_run(endpoints, f"test -s {rp_sub} && echo OK || true", timeout=20, tries=2).strip() == "OK":
                 pull_scp(endpoints, rp_sub, out_local / "subtitles" / f"{stem}.{lg}.srt")
-        ssh_run(endpoints, f"rm -rf /workspace/run/{pl}")
+        # Giữ LRU cache NVMe /workspace/cache_norm/{ckey}/ để chuyển sang R3/C3 trên cùng máy ấm không phải tải lại
+        ckey = cache_key_from_drive_path(f"projects/{series_dir.name}/{part}/")
+        cache_save_sh = (
+            "mkdir -p /workspace/cache_norm && "
+            "while [ \"$(df -BG /workspace | awk 'NR==2{gsub(/G/,\"\",$4); print $4}')\" -lt 15 ]; do "
+            "  OLD=$(ls -1tr /workspace/cache_norm 2>/dev/null | head -n 1); "
+            "  [ -z \"$OLD\" ] && break; "
+            "  rm -rf \"/workspace/cache_norm/$OLD\"; "
+            "done; "
+            "FREE_GB=$(df -BG /workspace | awk 'NR==2{gsub(/G/,\"\",$4); print $4}'); "
+            f"if [ \"${{FREE_GB:-0}}\" -ge 12 ]; then "
+            f"  mkdir -p /workspace/cache_norm/{ckey} && "
+            f"  ([ -s /workspace/run/{pl}/00/source_norm.mp4 ] && mv -f /workspace/run/{pl}/00/source_norm.mp4 /workspace/cache_norm/{ckey}/source_norm.mp4 || true) && "
+            f"  ([ -s /workspace/run/{pl}/02/vocals_48k_mono.flac ] && mv -f /workspace/run/{pl}/02/vocals_48k_mono.flac /workspace/cache_norm/{ckey}/vocals_48k_mono.flac || true) && "
+            f"  ([ -s /workspace/run/{pl}/02/instrumental_48k.flac ] && mv -f /workspace/run/{pl}/02/instrumental_48k.flac /workspace/cache_norm/{ckey}/instrumental_48k.flac || true) && "
+            f"  echo CACHED_{ckey}; "
+            "fi; "
+            f"rm -rf /workspace/run/{pl}"
+        )
+        c_out = ssh_run(endpoints, cache_save_sh, timeout=60, tries=2).strip()
+        if f"CACHED_{ckey}" in c_out:
+            print(f"[NVME-CACHE-SAVED] /workspace/cache_norm/{ckey}/", flush=True)
         print(f"[PART-PREP-READY] {part} -> {p_dir}", flush=True)
 
 
@@ -838,12 +930,17 @@ def main() -> int:
                 blacklist_offer(bl_oid, bl_gpu, f"Fail NVENC trong run_p1_p2_gpu (instance `{args.instance}`): {str(exc)[:180]}")
         raise
     finally:
-        # Dọn bí mật trên GPU & xóa cache bridge tạm trước khi hủy máy
-        try:
-            ssh_run(endpoints, "rm -f /root/.cache/huggingface/token /root/.config/rclone/rclone.conf", timeout=20, tries=2)
-        except Exception:
-            pass
-        if bridge_root and succeeded:
+        keep_warm = succeeded and (args.destroy_mode in ("on-error", "never"))
+        if keep_warm:
+            alt_str = f" alt_host={args.alt_host} alt_port={args.alt_port}" if (args.alt_host and args.alt_port) else ""
+            print(f"[KEEP-GPU-ENDPOINT] instance={args.instance} host={args.host} port={args.port}{alt_str}", flush=True)
+        else:
+            # Dọn bí mật trên GPU & xóa cache bridge tạm trước khi hủy máy
+            try:
+                ssh_run(endpoints, "rm -f /root/.cache/huggingface/token /root/.config/rclone/rclone.conf", timeout=20, tries=2)
+            except Exception:
+                pass
+        if bridge_root and succeeded and not keep_warm:
             try:
                 subprocess.run(["rclone", "purge", f"{bridge_root}/{series_dir.name}"], capture_output=True, timeout=60, creationflags=_NO_WIN)
             except Exception:
