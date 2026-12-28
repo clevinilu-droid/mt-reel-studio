@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import base64
 import hashlib
 import json
@@ -1403,107 +1404,304 @@ def build_review_audio(
     return placed, total_dur, used_moods, span_report
 
 
+_ANTI_CID_KB_PROFILES: tuple[dict[str, float], ...] = (
+    {"z0": 0.914, "z1": 0.868, "tx0": -0.020, "tx1":  0.020, "ty0": -0.012, "ty1":  0.010, "deg":  1.20, "tint":  1.0},
+    {"z0": 0.868, "z1": 0.914, "tx0":  0.020, "tx1": -0.018, "ty0":  0.012, "ty1": -0.010, "deg": -1.20, "tint": -1.0},
+    {"z0": 0.912, "z1": 0.866, "tx0":  0.018, "tx1": -0.020, "ty0": -0.014, "ty1":  0.008, "deg":  1.05, "tint":  0.85},
+    {"z0": 0.870, "z1": 0.915, "tx0": -0.020, "tx1":  0.018, "ty0":  0.010, "ty1": -0.012, "deg": -1.10, "tint": -0.85},
+    {"z0": 0.908, "z1": 0.866, "tx0":  0.000, "tx1":  0.022, "ty0":  0.012, "ty1": -0.012, "deg":  1.25, "tint":  1.0},
+    {"z0": 0.866, "z1": 0.912, "tx0":  0.022, "tx1":  0.000, "ty0": -0.010, "ty1":  0.012, "deg": -1.25, "tint": -1.0},
+)
+_ANTI_CID_SPEEDS: tuple[float, ...] = (1.09, 1.15, 1.11, 1.16)
+_ANTI_CID_SEARCH_OFFSETS: tuple[float, ...] = (
+    4.2, -4.2, 8.4, -8.4, 12.6, -12.6, 16.8, -16.8, 21.0, -21.0, 26.0, -26.0,
+    31.5, -31.5, 37.0, -37.0, 42.5, -42.5, 48.0, -48.0, 54.0, -54.0, 60.0, -60.0,
+    66.0, -66.0, 72.0, -72.0,
+)
+
+
+def _is_clear_sorted(
+    x: float,
+    span_src: float,
+    alloc_starts: list[float],
+    alloc_ivs: list[tuple[float, float]],
+    margin: float,
+) -> bool:
+    """Kiểm tra O(log N) xem [x-margin, x+span_src+margin] có chạm mảnh đã cấp phát nào không."""
+    lo_x = x - margin
+    hi_x = x + span_src + margin
+    idx = bisect.bisect_left(alloc_starts, hi_x)
+    # Kiểm tra các mảnh có start < hi_x ngược về cho tới khi chắc chắn không thể chạm lo_x
+    # (Mỗi mảnh dài tối đa ~10s, quét tối đa vài phần tử quanh vị trí chèn là đủ; chặn an toàn bằng lo_bound)
+    j = idx - 1
+    while j >= 0:
+        a, b = alloc_ivs[j]
+        if b > lo_x:
+            return False
+        if a < lo_x - 12.0:
+            break
+        j -= 1
+    return True
+
+
+def _insert_alloc_sorted(
+    st: float,
+    en: float,
+    alloc_starts: list[float],
+    alloc_ivs: list[tuple[float, float]],
+) -> None:
+    pos = bisect.bisect_left(alloc_starts, st)
+    alloc_starts.insert(pos, st)
+    alloc_ivs.insert(pos, (st, en))
+
+
+def _resolve_non_close_start(
+    cand: float,
+    span_src: float,
+    src_dur: float,
+    alloc_starts: list[float],
+    alloc_ivs: list[tuple[float, float]],
+    min_gap: float = 3.6,
+    fallback_gaps: tuple[float, ...] = (2.4, 1.5, 0.5, 0.05),
+) -> float:
+    """Giữ khoảng cách >= min_gap giữa các mảnh đã cấp phát (O(log N)), chống chồng lấn & chống trôi cảnh."""
+    hi_lim = max(1.5, float(src_dur) - float(span_src) - 0.5)
+    c0 = max(1.0, min(hi_lim, float(cand)))
+
+    if _is_clear_sorted(c0, span_src, alloc_starts, alloc_ivs, min_gap):
+        return c0
+
+    cands = [max(1.0, min(hi_lim, c0 + off)) for off in _ANTI_CID_SEARCH_OFFSETS]
+    for g in (min_gap, *fallback_gaps):
+        for x in cands:
+            if _is_clear_sorted(x, span_src, alloc_starts, alloc_ivs, g):
+                return x
+    return c0
+
+
 def plan_video_cuts(
     placed: list[dict[str, Any]],
     total_dur: float,
     src_dur: float,
-    max_broll_s: float = 2.80,
+    max_broll_s: float = 2.10,
+    anti_cid: bool = True,
 ) -> list[dict[str, Any]]:
-    """Chia frame chính xác (0.000s drift), B-roll <=2.8s không lặp cảnh & nhảy quãng, fade tại đầu/cuối Hồi."""
+    """Chia frame chính xác (0.000s drift), phá vDNA Content ID (<=2.15s, 2-pass chống trôi cảnh, đảo pha cục bộ, 1.09–1.16x, Ken Burns)."""
     cuts: list[dict[str, Any]] = []
     cum_frames = 0
     total_target_frames = int(round(total_dur * TARGET_FPS))
     prev_chap = ""
+    eff_max_s = max(1.35, min(float(max_broll_s), 2.15)) if anti_cid else float(max_broll_s)
 
-    for idx_seg, it in enumerate(placed):
-        seg = it["seg"]
-        chap = str(seg.get("chapter") or "")
-        next_chap = str(placed[idx_seg + 1]["seg"].get("chapter") or "") if idx_seg + 1 < len(placed) else ""
-        is_chap_start = (idx_seg == 0) or (chap != prev_chap)
-        is_chap_end = (idx_seg == len(placed) - 1) or (next_chap != chap)
-        prev_chap = chap
+    if anti_cid:
+        # Bước 1: Dựng trước toàn bộ slot cut & neo cảnh cho từng segment
+        seg_plans: list[dict[str, Any]] = []
+        alloc_starts: list[float] = []
+        alloc_ivs: list[tuple[float, float]] = []
 
-        is_last = idx_seg == len(placed) - 1
-        target_cum = total_target_frames if is_last else int(round(it["slot_end"] * TARGET_FPS))
-        seg_frames = max(1, target_cum - cum_frames)
-        cum_frames += seg_frames
+        for idx_seg, it in enumerate(placed):
+            seg = it["seg"]
+            chap = str(seg.get("chapter") or "")
+            next_chap = str(placed[idx_seg + 1]["seg"].get("chapter") or "") if idx_seg + 1 < len(placed) else ""
+            is_chap_start = (idx_seg == 0) or (chap != prev_chap)
+            is_chap_end = (idx_seg == len(placed) - 1) or (next_chap != chap)
+            prev_chap = chap
 
-        kind = str(seg.get("kind") or "narration")
-        raw_shots = list(seg.get("shots") or [[3.0, 7.0]])
-        safe_shots: list[tuple[float, float]] = []
-        for s0, s1 in raw_shots:
-            a = max(1.0, min(src_dur - 1.5, float(s0)))
-            b = max(a + 1.0, min(src_dur - 0.5, float(s1)))
-            safe_shots.append((a, b))
+            is_last = idx_seg == len(placed) - 1
+            target_cum = total_target_frames if is_last else int(round(it["slot_end"] * TARGET_FPS))
+            seg_frames = max(1, target_cum - cum_frames)
+            cum_frames += seg_frames
 
-        seg_cuts: list[dict[str, Any]] = []
-        if kind == "highlight_quote":
-            n_q = min(len(safe_shots), 2)
-            base_f = seg_frames // n_q
-            rem_f = seg_frames % n_q
-            for j in range(n_q):
-                cf = base_f + (1 if j < rem_f else 0)
-                a, _b = safe_shots[j]
-                seg_cuts.append({
-                    "frames": cf,
-                    "src_start": a,
-                    "is_highlight": True,
-                    "fade_in": False,
-                    "fade_out": False,
-                })
-        else:
+            kind = str(seg.get("kind") or "narration")
+            is_hl = kind == "highlight_quote"
+            raw_shots = list(seg.get("shots") or [[3.0, 7.0]])
+            safe_shots: list[tuple[float, float]] = []
+            for s0, s1 in raw_shots:
+                a = max(1.0, min(src_dur - 1.5, float(s0)))
+                b = max(a + 1.0, min(src_dur - 0.5, float(s1)))
+                safe_shots.append((a, b))
+
             seg_s = seg_frames / TARGET_FPS
-            n_sub = max(1, math.ceil(seg_s / max_broll_s))
+            n_sub = max(1, math.ceil(seg_s / eff_max_s))
             if n_sub > seg_frames:
                 n_sub = seg_frames
             base_f = seg_frames // n_sub
             rem_f = seg_frames % n_sub
+            cfs = [base_f + (1 if j < rem_f else 0) for j in range(n_sub)]
 
-            # Cấp mỗi sub-clip một điểm bắt đầu riêng trong phạm vi cửa sổ scene, TUYỆT ĐỐI không lặp hay nhảy xa
-            starts: list[float] = []
-            if len(safe_shots) >= n_sub:
-                starts = [safe_shots[j][0] for j in range(n_sub)]
-            else:
-                pool_starts: list[float] = []
-                for a, b in safe_shots:
-                    win_len = b - a
-                    if win_len >= 6.5:
-                        k_local = max(1, min(n_sub, int(round(win_len / 3.2))))
-                        step = win_len / k_local
-                        for k in range(k_local):
-                            pool_starts.append(a + k * step)
-                    else:
-                        pool_starts.append(a)
-                while len(pool_starts) < n_sub:
-                    last_a = pool_starts[-1]
-                    max_b = max(b for _, b in safe_shots)
-                    next_a = min(last_a + 3.4, max(last_a + 1.5, max_b - 2.0))
-                    pool_starts.append(min(src_dur - 4.0, next_a))
-                starts = pool_starts[:n_sub]
+            pool_starts: list[float] = [s[0] for s in safe_shots] or [3.0]
+            while len(pool_starts) < n_sub:
+                pool_starts.append(min(max(1.0, src_dur - 4.0), pool_starts[-1] + 6.2))
 
-            for j in range(n_sub):
-                cf = base_f + (1 if j < rem_f else 0)
+            seg_plans.append({
+                "idx_seg": idx_seg,
+                "is_hl": is_hl,
+                "is_chap_start": is_chap_start,
+                "is_chap_end": is_chap_end,
+                "n_declared": min(len(safe_shots), n_sub),
+                "cfs": cfs,
+                "pool_starts": pool_starts[:n_sub],
+                "resolved": [0.0] * n_sub,
+            })
+
+        # Pass 1: Khóa cứng các shot đã khai báo trong kịch bản trước (0 trôi cảnh, 0 hiệu ứng domino)
+        for sp in seg_plans:
+            for j in range(sp["n_declared"]):
+                cf = sp["cfs"][j]
                 if cf <= 0:
                     continue
-                seg_cuts.append({
+                span_src = (cf / TARGET_FPS) * 1.16
+                st_j = _resolve_non_close_start(
+                    sp["pool_starts"][j], span_src, src_dur, alloc_starts, alloc_ivs,
+                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.5, 0.05),
+                )
+                _insert_alloc_sorted(st_j, st_j + span_src, alloc_starts, alloc_ivs)
+                sp["resolved"][j] = st_j
+
+        # Pass 2: Điền các sub-cut tổng hợp bổ sung vào khoảng trống quanh cảnh đó (ưu tiên gap >= 3.6s -> 2.4s -> 1.5s -> 0.5s -> 0.05s)
+        for sp in seg_plans:
+            for j in range(sp["n_declared"], len(sp["cfs"])):
+                cf = sp["cfs"][j]
+                if cf <= 0:
+                    continue
+                span_src = (cf / TARGET_FPS) * 1.16
+                st_j = _resolve_non_close_start(
+                    sp["pool_starts"][j], span_src, src_dur, alloc_starts, alloc_ivs,
+                    min_gap=3.6, fallback_gaps=(2.4, 1.5, 0.5, 0.05),
+                )
+                _insert_alloc_sorted(st_j, st_j + span_src, alloc_starts, alloc_ivs)
+                sp["resolved"][j] = st_j
+
+        for sp in seg_plans:
+            seg_cuts = [
+                {
                     "frames": cf,
-                    "src_start": starts[j],
-                    "is_highlight": False,
+                    "src_start": st_j,
+                    "is_highlight": sp["is_hl"],
                     "fade_in": False,
                     "fade_out": False,
-                })
+                }
+                for cf, st_j in zip(sp["cfs"], sp["resolved"])
+                if cf > 0
+            ]
+            if len(seg_cuts) >= 2 and sp["idx_seg"] % 2 == 1:
+                span_seg = max(c["src_start"] for c in seg_cuts) - min(c["src_start"] for c in seg_cuts)
+                if span_seg <= 28.0:
+                    starts_rev = [c["src_start"] for c in reversed(seg_cuts)]
+                    for c_item, st_r in zip(seg_cuts, starts_rev):
+                        c_item["src_start"] = st_r
+            if seg_cuts:
+                if sp["is_chap_start"]:
+                    seg_cuts[0]["fade_in"] = True
+                if sp["is_chap_end"]:
+                    seg_cuts[-1]["fade_out"] = True
+                cuts.extend(seg_cuts)
+    else:
+        for idx_seg, it in enumerate(placed):
+            seg = it["seg"]
+            chap = str(seg.get("chapter") or "")
+            next_chap = str(placed[idx_seg + 1]["seg"].get("chapter") or "") if idx_seg + 1 < len(placed) else ""
+            is_chap_start = (idx_seg == 0) or (chap != prev_chap)
+            is_chap_end = (idx_seg == len(placed) - 1) or (next_chap != chap)
+            prev_chap = chap
 
-        if seg_cuts:
-            if is_chap_start:
-                seg_cuts[0]["fade_in"] = True
-            if is_chap_end:
-                seg_cuts[-1]["fade_out"] = True
-            cuts.extend(seg_cuts)
+            is_last = idx_seg == len(placed) - 1
+            target_cum = total_target_frames if is_last else int(round(it["slot_end"] * TARGET_FPS))
+            seg_frames = max(1, target_cum - cum_frames)
+            cum_frames += seg_frames
+
+            kind = str(seg.get("kind") or "narration")
+            is_hl = kind == "highlight_quote"
+            raw_shots = list(seg.get("shots") or [[3.0, 7.0]])
+            safe_shots_l: list[tuple[float, float]] = []
+            for s0, s1 in raw_shots:
+                a = max(1.0, min(src_dur - 1.5, float(s0)))
+                b = max(a + 1.0, min(src_dur - 0.5, float(s1)))
+                safe_shots_l.append((a, b))
+
+            seg_cuts_l: list[dict[str, Any]] = []
+            if is_hl:
+                n_q = min(len(safe_shots_l), 2)
+                base_f = seg_frames // n_q
+                rem_f = seg_frames % n_q
+                for j in range(n_q):
+                    cf = base_f + (1 if j < rem_f else 0)
+                    a, _b = safe_shots_l[j]
+                    seg_cuts_l.append({
+                        "frames": cf,
+                        "src_start": a,
+                        "is_highlight": True,
+                        "fade_in": False,
+                        "fade_out": False,
+                    })
+            else:
+                seg_s = seg_frames / TARGET_FPS
+                n_sub = max(1, math.ceil(seg_s / eff_max_s))
+                if n_sub > seg_frames:
+                    n_sub = seg_frames
+                base_f = seg_frames // n_sub
+                rem_f = seg_frames % n_sub
+
+                starts: list[float] = []
+                if len(safe_shots_l) >= n_sub:
+                    starts = [safe_shots_l[j][0] for j in range(n_sub)]
+                else:
+                    pool_starts_leg: list[float] = []
+                    for a, b in safe_shots_l:
+                        win_len = b - a
+                        if win_len >= 6.5:
+                            k_local = max(1, min(n_sub, int(round(win_len / 3.2))))
+                            step = win_len / k_local
+                            for k in range(k_local):
+                                pool_starts_leg.append(a + k * step)
+                        else:
+                            pool_starts_leg.append(a)
+                    while len(pool_starts_leg) < n_sub:
+                        last_a = pool_starts_leg[-1]
+                        max_b = max(b for _, b in safe_shots_l)
+                        next_a = min(last_a + 3.4, max(last_a + 1.5, max_b - 2.0))
+                        pool_starts_leg.append(min(src_dur - 4.0, next_a))
+                    starts = pool_starts_leg[:n_sub]
+
+                for j in range(n_sub):
+                    cf = base_f + (1 if j < rem_f else 0)
+                    if cf <= 0:
+                        continue
+                    seg_cuts_l.append({
+                        "frames": cf,
+                        "src_start": starts[j],
+                        "is_highlight": False,
+                        "fade_in": False,
+                        "fade_out": False,
+                    })
+
+            if seg_cuts_l:
+                if is_chap_start:
+                    seg_cuts_l[0]["fade_in"] = True
+                if is_chap_end:
+                    seg_cuts_l[-1]["fade_out"] = True
+                cuts.extend(seg_cuts_l)
 
     out_cursor_f = 0
     for idx_cut, c in enumerate(cuts):
         c["out_start_s"] = out_cursor_f / float(TARGET_FPS)
-        c["alt_zoom"] = (idx_cut % 2 == 1 and not c.get("is_highlight"))
+        if anti_cid:
+            c["anti_cid"] = True
+            c["alt_zoom"] = False
+            c["src_speed"] = _ANTI_CID_SPEEDS[idx_cut % len(_ANTI_CID_SPEEDS)]
+            prof = _ANTI_CID_KB_PROFILES[idx_cut % len(_ANTI_CID_KB_PROFILES)]
+            c["kb_z0"] = prof["z0"]
+            c["kb_z1"] = prof["z1"]
+            c["kb_tx0"] = prof["tx0"]
+            c["kb_tx1"] = prof["tx1"]
+            c["kb_ty0"] = prof["ty0"]
+            c["kb_ty1"] = prof["ty1"]
+            c["kb_deg"] = prof["deg"]
+            c["kb_tint"] = prof["tint"]
+        else:
+            c["anti_cid"] = False
+            c["src_speed"] = 1.0
+            c["alt_zoom"] = (idx_cut % 2 == 1 and not c.get("is_highlight"))
         out_cursor_f += int(c["frames"])
     return cuts
 
@@ -1714,6 +1912,11 @@ def _run_zerocopy_shard_worker(spec_path: Path, raw_out: Path, done_json: Path, 
     ramp_left_keep = (1.0 - torch.linspace(110.0 / 255.0, 0.0, edge_w, device=device, dtype=dtype)).view(1, 1, 1, edge_w)
     ramp_right_keep = (1.0 - torch.linspace(0.0, 110.0 / 255.0, edge_w, device=device, dtype=dtype)).view(1, 1, 1, edge_w)
 
+    # Precompute vignette mềm cho khung giữa (chống Visual Content ID)
+    yy_v = torch.linspace(-1.0, 1.0, OUT_H, device=device, dtype=torch.float32).view(1, 1, OUT_H, 1)
+    xx_v = torch.linspace(-1.0, 1.0, center_w, device=device, dtype=torch.float32).view(1, 1, 1, center_w)
+    vig_fg = torch.clamp(1.0 - 0.095 * (0.5 * (xx_v * xx_v + yy_v * yy_v)), 0.88, 1.0).to(dtype)
+
     # Preload moving watermark trên GPU
     wm_rgb_t = None
     wm_a_t = None
@@ -1780,13 +1983,50 @@ def _run_zerocopy_shard_worker(spec_path: Path, raw_out: Path, done_json: Path, 
         bg_l = 0.2126 * bg[:, 0:1] + 0.7152 * bg[:, 1:2] + 0.0722 * bg[:, 2:3]
         canvas = torch.clamp(bg_l + 0.85 * (bg - bg_l), 0.0, 1.0)
 
-        # Khung giữa sắc nét (bicubic antialias trên FP32 tránh lỗi Half CUDA + CAS 0.22 + contrast=1.03, saturation=1.05)
-        fg = F.interpolate(cropped.float(), size=(OUT_H, center_w), mode="bicubic", align_corners=False, antialias=True).to(dtype)
-        fg = torch.clamp(fg, 0.0, 1.0)
-        fg = _cas_sharpen_rgb_luma(fg, 0.22)
-        fg = torch.clamp((fg - 0.5) * 1.03 + 0.5, 0.0, 1.0)
-        fg_l = 0.2126 * fg[:, 0:1] + 0.7152 * fg[:, 1:2] + 0.0722 * fg[:, 2:3]
-        fg = torch.clamp(fg_l + 1.05 * (fg - fg_l), 0.0, 1.0)
+        # Khung giữa sắc nét: anti_cid Ken Burns + micro-tilt + tint + vignette (hoặc legacy bicubic)
+        if cut.get("anti_cid"):
+            denom = float(max(1, int(cut["frames"]) - 1))
+            p = torch.arange(k_start, k_start + n, device=device, dtype=torch.float32) / denom
+            z0 = float(cut.get("kb_z0", 0.914))
+            z1 = float(cut.get("kb_z1", 0.868))
+            tx0 = float(cut.get("kb_tx0", 0.0))
+            tx1 = float(cut.get("kb_tx1", 0.0))
+            ty0 = float(cut.get("kb_ty0", 0.0))
+            ty1 = float(cut.get("kb_ty1", 0.0))
+            z = z0 + (z1 - z0) * p
+            tx = tx0 + (tx1 - tx0) * p
+            ty = ty0 + (ty1 - ty0) * p
+            rad = float(cut.get("kb_deg") or 0.0) * (math.pi / 180.0)
+            ar = float(center_w) / float(OUT_H)
+            ca = math.cos(rad)
+            sa = math.sin(rad)
+            theta = torch.zeros((n, 2, 3), device=device, dtype=torch.float32)
+            theta[:, 0, 0] = z * ca
+            theta[:, 0, 1] = -z * (sa / ar)
+            theta[:, 0, 2] = tx
+            theta[:, 1, 0] = z * (sa * ar)
+            theta[:, 1, 1] = z * ca
+            theta[:, 1, 2] = ty
+            grid = F.affine_grid(theta, size=[n, 3, OUT_H, center_w], align_corners=False)
+            fg = F.grid_sample(cropped.float(), grid, mode="bilinear", padding_mode="border", align_corners=False).to(dtype)
+            fg = torch.clamp(fg, 0.0, 1.0)
+            fg = _cas_sharpen_rgb_luma(fg, 0.24)
+            fg = torch.clamp((fg - 0.5) * 1.035 + 0.5, 0.0, 1.0)
+            fg_l = 0.2126 * fg[:, 0:1] + 0.7152 * fg[:, 1:2] + 0.0722 * fg[:, 2:3]
+            fg = torch.clamp(fg_l + 1.05 * (fg - fg_l), 0.0, 1.0)
+            tint = float(cut.get("kb_tint") or 0.0) * 0.020
+            fg[:, 0:1] = torch.clamp(fg[:, 0:1] * (1.0 + tint), 0.0, 1.0)
+            fg[:, 2:3] = torch.clamp(fg[:, 2:3] * (1.0 - tint), 0.0, 1.0)
+            fg = fg * vig_fg
+            fg[:, :, :, :2] = fg[:, :, :, :2] * 0.92 + 0.068
+            fg[:, :, :, -2:] = fg[:, :, :, -2:] * 0.92 + 0.068
+        else:
+            fg = F.interpolate(cropped.float(), size=(OUT_H, center_w), mode="bicubic", align_corners=False, antialias=True).to(dtype)
+            fg = torch.clamp(fg, 0.0, 1.0)
+            fg = _cas_sharpen_rgb_luma(fg, 0.22)
+            fg = torch.clamp((fg - 0.5) * 1.03 + 0.5, 0.0, 1.0)
+            fg_l = 0.2126 * fg[:, 0:1] + 0.7152 * fg[:, 1:2] + 0.0722 * fg[:, 2:3]
+            fg = torch.clamp(fg_l + 1.05 * (fg - fg_l), 0.0, 1.0)
 
         canvas[:, :, :, center_x : center_x + center_w] = fg
         if center_x >= edge_w:
@@ -1839,7 +2079,8 @@ def _run_zerocopy_shard_worker(spec_path: Path, raw_out: Path, done_json: Path, 
             for cut in cuts:
                 c_frames = int(cut["frames"])
                 start_idx = max(0, int(round(float(cut["src_start"]) * TARGET_FPS)))
-                idx_all = [min(total_src_frames - 1, start_idx + k) for k in range(c_frames)]
+                src_speed = float(cut.get("src_speed") or 1.0)
+                idx_all = [min(total_src_frames - 1, start_idx + int(round(k * src_speed))) for k in range(c_frames)]
                 pos = 0
                 while pos < c_frames:
                     chunk_idx = idx_all[pos : pos + batch_sz]
@@ -2068,10 +2309,36 @@ def render_cuts_and_mux(
         zx = max(0, (1080 - crop_w_z) // 2)
         zy = max(0, (eff_src_h - crop_h_z) // 2)
 
-        def _zoom_fx(use_zoom: bool) -> str:
-            if use_zoom:
-                return f",crop={crop_w_z}:{crop_h_z}:{zx}:{zy},scale=1080:{eff_src_h}:flags=bilinear,setsar=1"
-            return ",setsar=1"
+        def _cut_src_fx(cut: dict[str, Any]) -> tuple[float, str]:
+            dur_s_c = int(cut["frames"]) / TARGET_FPS
+            spd = float(cut.get("src_speed") or 1.0)
+            read_dur_s = dur_s_c * spd + 0.85
+            if cut.get("anti_cid"):
+                zm = 0.5 * (float(cut.get("kb_z0", 0.89)) + float(cut.get("kb_z1", 0.89)))
+                txm = 0.5 * (float(cut.get("kb_tx0", 0.0)) + float(cut.get("kb_tx1", 0.0)))
+                tym = 0.5 * (float(cut.get("kb_ty0", 0.0)) + float(cut.get("kb_ty1", 0.0)))
+                cw_c = max(2, int(round(1080 * zm)) // 2 * 2)
+                ch_c = max(2, int(round(eff_src_h * zm)) // 2 * 2)
+                cx_c = max(0, min(1080 - cw_c, int(round((1080 - cw_c) * 0.5 + txm * 540.0))))
+                cy_c = max(0, min(eff_src_h - ch_c, int(round((eff_src_h - ch_c) * 0.5 + tym * (eff_src_h * 0.5)))))
+                rs = round(float(cut.get("kb_tint", 0.0)) * 0.020, 4)
+                chain = (
+                    f"setpts=PTS/{spd:.4f},fps={TARGET_FPS},format=yuv420p,"
+                    f"tpad=stop_mode=clone:stop_duration=2.5,trim=end_frame={cut['frames']},setpts=PTS-STARTPTS,"
+                    f"crop={cw_c}:{ch_c}:{cx_c}:{cy_c},scale=1080:{eff_src_h}:flags=bilinear,"
+                    f"colorbalance=rs={rs}:bs={-rs},vignette=PI/7,setsar=1"
+                )
+                return read_dur_s, chain
+            zoom_tail = (
+                f",crop={crop_w_z}:{crop_h_z}:{zx}:{zy},scale=1080:{eff_src_h}:flags=bilinear,setsar=1"
+                if bool(cut.get("alt_zoom"))
+                else ",setsar=1"
+            )
+            chain = (
+                f"fps={TARGET_FPS},setpts=PTS-STARTPTS,format=yuv420p,"
+                f"tpad=stop_mode=clone:stop_duration=2.0,trim=end_frame={cut['frames']},setpts=PTS-STARTPTS{zoom_tail}"
+            )
+            return dur_s_c + 0.80, chain
 
         def _enc_flags(force_cpu: bool = False) -> list[str]:
             if use_nvenc and not force_cpu:
@@ -2104,8 +2371,9 @@ def render_cuts_and_mux(
 
             hw_in = ["-hwaccel", "cuda"] if (use_nvdec and not force_cpu) else []
             out_s = float(cut.get("out_start_s") or 0.0)
+            read_dur_s, src_chain = _cut_src_fx(cut)
             fcomplex = (
-                f"[0:v]fps={TARGET_FPS},setpts=PTS-STARTPTS,format=yuv420p,tpad=stop_mode=clone:stop_duration=2.0,trim=end_frame={cut['frames']},setpts=PTS-STARTPTS{_zoom_fx(bool(cut.get('alt_zoom')))}[raw];"
+                f"[0:v]{src_chain}[raw];"
                 + _compose_filter("raw", out_s, tail_fx, 1, 2)
             )
             extra_wm_in = ["-framerate", str(TARGET_FPS), "-loop", "1", "-i", str(wm_info[0])] if wm_info is not None else []
@@ -2113,7 +2381,7 @@ def render_cuts_and_mux(
                 "ffmpeg", "-y", "-v", "error",
                 *hw_in,
                 "-ss", f"{cut['src_start']:.3f}",
-                "-t", f"{dur_s + 0.80:.3f}",
+                "-t", f"{read_dur_s:.3f}",
                 "-i", str(source_video),
                 "-framerate", str(TARGET_FPS), "-loop", "1", "-i", str(overlay_png),
                 *extra_wm_in,
@@ -2155,11 +2423,9 @@ def render_cuts_and_mux(
             branch_filters: list[str] = []
             concat_in: list[str] = []
             for j, c in enumerate(b_cuts):
-                dur_j = int(c["frames"]) / TARGET_FPS
-                in_args.extend([*hw_in, "-ss", f"{c['src_start']:.3f}", "-t", f"{dur_j + 0.80:.3f}", "-i", str(source_video)])
-                branch_filters.append(
-                    f"[{j}:v]fps={TARGET_FPS},setpts=PTS-STARTPTS,format=yuv420p,tpad=stop_mode=clone:stop_duration=2.0,trim=end_frame={c['frames']},setpts=PTS-STARTPTS{_zoom_fx(bool(c.get('alt_zoom')))}[v{j}]"
-                )
+                read_dur_j, src_chain_j = _cut_src_fx(c)
+                in_args.extend([*hw_in, "-ss", f"{c['src_start']:.3f}", "-t", f"{read_dur_j:.3f}", "-i", str(source_video)])
+                branch_filters.append(f"[{j}:v]{src_chain_j}[v{j}]")
                 concat_in.append(f"[v{j}]")
 
             fcomplex = (
@@ -2440,6 +2706,7 @@ def validate_script_json(
     unpunctuated_long_segs: list[str] = []
     thousands_dot_segs: list[str] = []
     intro_slang_segs: list[str] = []
+    long_highlight_segs: list[str] = []
 
     for idx_seg, s in enumerate(segs):
         sid = int(s["id"])
@@ -2484,6 +2751,8 @@ def validate_script_json(
                 if overlap > 0.2:
                     raise AssertionError(f"Shot trùng/chồng lấn giữa seg #{prev_id} [{pa},{pb}] và seg #{sid} [{a_f},{b_f}]")
             used_intervals.append((sid, a_f, b_f))
+            if s.get("kind") == "highlight_quote" and (b_f - a_f) > 6.5:
+                long_highlight_segs.append(f"#{sid}({b_f - a_f:.2f}s)")
 
         est_dur = w_cnt / 4.5 + float(s.get("pause_after_s", 0.30))
         need_sub = 1 if s.get("kind") == "highlight_quote" else max(1, math.ceil(est_dur / 2.80))
@@ -2492,20 +2761,25 @@ def validate_script_json(
             if max_span < need_sub * 2.8:
                 short_coverage.append(sid)
 
+    close_shot_gaps: list[str] = []
     dense_shot_chains: list[str] = []
     if used_intervals:
         sorted_ivs = sorted(used_intervals, key=lambda x: (x[1], x[2]))
+        for (prev_id, _pa, pb), (sid_i, a_i, _bi) in zip(sorted_ivs, sorted_ivs[1:]):
+            gap_iv = a_i - pb
+            if gap_iv < 3.8:
+                close_shot_gaps.append(f"#{prev_id}->#{sid_i}(gap={gap_iv:.2f}s@{pb:.1f}s)")
         c_sids = [sorted_ivs[0][0]]
         c_start = sorted_ivs[0][1]
         c_end = sorted_ivs[0][2]
         c_cnt = 1
         for sid_i, a_i, b_i in sorted_ivs[1:]:
-            if (a_i - c_end) < 4.5:
+            if (a_i - c_end) < 4.6:
                 c_end = max(c_end, b_i)
                 c_sids.append(sid_i)
                 c_cnt += 1
             else:
-                if c_cnt >= 4 and (c_end - c_start) >= 15.0:
+                if (c_cnt >= 3 and (c_end - c_start) >= 11.5) or (c_cnt >= 4 and (c_end - c_start) >= 14.0):
                     dense_shot_chains.append(
                         f"segs #{c_sids[0]}..#{c_sids[-1]} ({c_start:.1f}s-{c_end:.1f}s, span={c_end - c_start:.1f}s, {c_cnt} shots)"
                     )
@@ -2513,7 +2787,7 @@ def validate_script_json(
                 c_start = a_i
                 c_end = b_i
                 c_cnt = 1
-        if c_cnt >= 4 and (c_end - c_start) >= 15.0:
+        if (c_cnt >= 3 and (c_end - c_start) >= 11.5) or (c_cnt >= 4 and (c_end - c_start) >= 14.0):
             dense_shot_chains.append(
                 f"segs #{c_sids[0]}..#{c_sids[-1]} ({c_start:.1f}s-{c_end:.1f}s, span={c_end - c_start:.1f}s, {c_cnt} shots)"
             )
@@ -2536,9 +2810,17 @@ def validate_script_json(
         raise AssertionError(
             f"Lời đọc nhắc 'Hồi 1/2/3 / Mở đầu hồi...' (cần kể liền mạch 1 mạch): segs={meta_act_ref_segs[:8]}"
         )
+    if close_shot_gaps and not eff_allow_legacy_shots:
+        raise AssertionError(
+            f"Cặp shot quá sát nhau < 3.8s (nguy cơ Visual Content ID, bắt buộc giãn >= 4.0-15.0s): {close_shot_gaps[:8]}"
+        )
+    if long_highlight_segs and not eff_allow_legacy_shots:
+        raise AssertionError(
+            f"Highlight Quote có cửa sổ shot > 6.5s (nguy cơ Visual Content ID, tối đa <= 6.5s): {long_highlight_segs[:8]}"
+        )
     if dense_shot_chains and not eff_allow_legacy_shots:
         raise AssertionError(
-            f"Chuỗi shot bám sát nguồn >= 15s (nguy cơ Visual Content ID, cần nhảy cóc 6-15s): {dense_shot_chains[:6]}"
+            f"Chuỗi shot bám sát nguồn (>= 3 shots / >= 11.5s, nguy cơ Visual Content ID, cần nhảy cóc 6-15s): {dense_shot_chains[:6]}"
         )
 
     # Phát hiện shots rải đều cơ học (công thức cộng đều t_start + i * step thay vì bám mốc thoại thực tế trong SRT)
@@ -2646,6 +2928,8 @@ def validate_script_json(
         "thousands_dot_segs": thousands_dot_segs,
         "intro_slang_segs": intro_slang_segs,
         "meta_act_ref_segs": meta_act_ref_segs,
+        "close_shot_gaps": close_shot_gaps,
+        "long_highlight_segs": long_highlight_segs,
         "dense_shot_chains": dense_shot_chains,
         "linear_step_windows": linear_step_windows,
         "backtrack_jumps": backtrack_jumps,
@@ -2692,6 +2976,9 @@ def main() -> int:
     ap.add_argument("--remix-voice-file", type=Path, default=None, help="Tron lai nhac nen local tu file .voice.m4a san co (0 GPU)")
     ap.add_argument("--bgm-plan-json", type=Path, default=None, help="File JSON chi dinh ro cac truong doan mood/start_s/end_s")
     ap.add_argument("--allow-legacy-act-labels", action="store_true", help="Cho phep kich ban cu co nhac Hoi 1/2/3 khi remix lai audio")
+    ap.add_argument("--allow-legacy-shots", action="store_true", help="Cho phép render lại kịch bản cũ có shot sát nhau (tầng cắt vẫn tự giãn gap & bật Anti-CID)")
+    ap.add_argument("--max-cut-s", type=float, default=2.10, help="Thời lượng tối đa mỗi cú cắt hình (mặc định 2.10s chống Visual Content ID)")
+    ap.add_argument("--no-anti-cid", action="store_true", help="Tắt biến đổi Ken Burns / tốc độ / đảo pha chống Visual Content ID")
     ap.add_argument("--reuse-audio-m4a", type=Path, default=None, help="Tai su dung truc tiep file .vi.m4a co san (0s TTS)")
     ap.add_argument("--reuse-srt", type=Path, default=None, help="File .vi.srt tuong ung khi dung --reuse-audio-m4a")
     ap.add_argument("--reuse-voice-m4a", type=Path, default=None, help="File .voice.m4a tuy chon copy kem khi dung --reuse-audio-m4a")
@@ -2720,6 +3007,7 @@ def main() -> int:
     )
     allow_legacy_shots = bool(
         args.allow_legacy_act_labels
+        or args.allow_legacy_shots
         or args.remix_voice_file is not None
         or args.audio_only_sync_srt is not None
     )
@@ -2984,7 +3272,13 @@ def main() -> int:
     crop_y = max(0, int(args.crop_y))
     crop_h = min(int(args.crop_top_h), int(info["height"]) - crop_y)
 
-    cuts = plan_video_cuts(placed, total_dur, src_dur=src_dur, max_broll_s=2.80)
+    cuts = plan_video_cuts(
+        placed,
+        total_dur,
+        src_dur=src_dur,
+        max_broll_s=float(args.max_cut_s),
+        anti_cid=(not args.no_anti_cid),
+    )
     chosen_backend = _resolve_render_backend(args.render_backend, args.allow_cpu)
     print(f"[RENDER-BACKEND] requested={args.render_backend} -> selected={chosen_backend}", flush=True)
     if chosen_backend == "cuda_zerocopy":
@@ -3048,6 +3342,8 @@ def main() -> int:
         "sar": final_info["sar"],
         "dar": final_info["dar"],
         "max_broll_shot_s": round(broll_max, 2),
+        "anti_cid": bool(not args.no_anti_cid),
+        "max_cut_s": round(float(args.max_cut_s), 2),
         "highlight_total_s": round(hl_total, 2),
         "highlight_ratio_pct": round(100.0 * hl_total / max(1e-3, final_info["duration"]), 2),
         "voice": f"clone:{args.clone_ref_wav.name}" if args.clone_ref_wav else args.vi_voice,

@@ -426,6 +426,11 @@ def _run_on_instance(
             f" --reuse-voice-m4a '{ra_dir}/{stem}.voice.m4a'"
         )
 
+    anti_cid_flags = f" --max-cut-s {float(args.max_cut_s):.2f}"
+    if args.allow_legacy_shots:
+        anti_cid_flags += " --allow-legacy-shots"
+    if args.no_anti_cid:
+        anti_cid_flags += " --no-anti-cid"
     run_cmd = (
         f"python3 -u /workspace/scripts/render_review_video.py "
         f"--source-video /workspace/run/source_norm.mp4 "
@@ -441,7 +446,7 @@ def _run_on_instance(
         f"--crop-y {int(args.crop_y)} "
         f"--crop-top-h {int(args.crop_top_h)} "
         f"--workers {int(args.workers)} "
-        f"--render-backend '{args.render_backend}'{parallel_dl_flags}{clone_flag}{bgm_plan_flag}{reuse_audio_flags} && "
+        f"--render-backend '{args.render_backend}'{anti_cid_flags}{parallel_dl_flags}{clone_flag}{bgm_plan_flag}{reuse_audio_flags} && "
         f"printf '%s\\n' '{args.drive_source}' > /workspace/run/source_norm.src"
     )
     print("[RUN-REVIEW] Rendering on Vast GPU (detached anti-drop SSH) ...", flush=True)
@@ -495,6 +500,9 @@ def main() -> int:
     ap.add_argument("--no-prewarm-gpu", action="store_true", help="Tat thue & tai san source_norm.mp4 tren GPU Vast song song luc chay Gemini TTS local")
     ap.add_argument("--force-tts", action="store_true", help="Tong hop lai audio Gemini TTS ngay ca khi local da co .vi.m4a")
     ap.add_argument("--force", action="store_true", help="Render lai ngay ca khi local da co file .mp4")
+    ap.add_argument("--allow-legacy-shots", action="store_true", help="Cho phep kich ban cu co shot sat nhau khi render lai")
+    ap.add_argument("--max-cut-s", type=float, default=2.10, help="Thoi luong toi da moi cu cat hinh (mac dinh 2.10s)")
+    ap.add_argument("--no-anti-cid", action="store_true", help="Tat bien doi Ken Burns / toc do / dao pha chong Visual Content ID")
     args = ap.parse_args()
 
     args.local_out.mkdir(parents=True, exist_ok=True)
@@ -512,8 +520,13 @@ def main() -> int:
         "--crop-y", str(int(args.crop_y)),
         "--crop-top-h", str(int(args.crop_top_h)),
         "--out-dir", str(args.local_out),
+        "--max-cut-s", f"{float(args.max_cut_s):.2f}",
         "--dry-run-hud",
     ]
+    if args.allow_legacy_shots:
+        preflight_cmd.append("--allow-legacy-shots")
+    if args.no_anti_cid:
+        preflight_cmd.append("--no-anti-cid")
     if args.watermark and args.watermark.is_file():
         preflight_cmd += ["--watermark", str(args.watermark)]
     pf = subprocess.run(preflight_cmd, cwd=str(ROOT), capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=_NO_WIN)

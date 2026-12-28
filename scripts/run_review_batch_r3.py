@@ -100,6 +100,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=0)
     ap.add_argument("--alt-host", default="")
     ap.add_argument("--alt-port", type=int, default=0)
+    ap.add_argument("--max-cut-s", type=float, default=2.10)
+    ap.add_argument("--no-anti-cid", action="store_true")
     args = ap.parse_args()
 
     sdir = ROOT / "projects" / args.series
@@ -164,8 +166,11 @@ def main() -> int:
                 "--crop-top-h", str(int(args.crop_top_h)),
                 "--workers", str(int(args.workers)),
                 "--render-backend", args.render_backend,
+                "--max-cut-s", f"{float(args.max_cut_s):.2f}",
                 "--max-dph", str(float(args.max_dph)),
             ]
+            if args.no_anti_cid:
+                cmd.append("--no-anti-cid")
             if args.docker_image.strip():
                 cmd += ["--docker-image", args.docker_image.strip()]
             bgm_plan = rdir / "bgm_plan.json"
