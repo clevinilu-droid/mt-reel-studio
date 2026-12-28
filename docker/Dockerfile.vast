@@ -37,7 +37,7 @@ RUN uv pip install --system --break-system-packages --no-cache \
         "onnxruntime-gpu[cuda,cudnn]>=1.30" \
     && python3 -c 'import glob, os, torch; sp=os.path.dirname(os.path.dirname(torch.__file__)); libs=[p for p in sorted(glob.glob(sp+"/nvidia/*/lib")) if "/conda/" not in p]; open("/etc/ld.so.conf.d/nvidia_pip.conf","w").write("\n".join(libs)+"\n") if libs else None' \
     && ldconfig \
-    && python3 -c 'import torch, torchvision, torchaudio, vieneu, librosa, soundfile, PIL, cv2, yaml, rapidocr, PyNvVideoCodec, onnxruntime; print("BUILD_IMPORT_OK torch=" + torch.__version__ + " nvc=" + getattr(PyNvVideoCodec, "__version__", "?") + " ort=" + onnxruntime.__version__)'
+    && python3 -c 'import importlib.metadata, torch, torchvision, torchaudio, vieneu, librosa, soundfile, PIL, cv2, yaml, rapidocr, onnxruntime; print("BUILD_IMPORT_OK torch=" + torch.__version__ + " nvc=" + importlib.metadata.version("PyNvVideoCodec") + " ort=" + onnxruntime.__version__)'
 
 # 3. Pre-bake 4 bộ model công khai (0% secret) để mở GPU Vast.ai là chạy ngay (0s tải từ Drive)
 RUN mkdir -p /root/.cache/huggingface/hub /opt/bandit-v2-models /opt/silero-vad \
