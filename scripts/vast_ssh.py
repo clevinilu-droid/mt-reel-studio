@@ -311,22 +311,24 @@ def run_detached_with_live_log(
             raise TimeoutError(f"Remote job {job_name} exceeded {max_wall_sec}s")
         time.sleep(poll_sec)
         ep = endpoints[ep_idx % len(endpoints)]
-        py_poll = (
-            "python3 -c \""
-            "import os; "
-            f"lp, dp, off = '{log_f}', '{done_f}', {sent_bytes}; "
-            "b = b''; "
+        py_poll_src = (
+            "import os\n"
+            f"lp, dp, off = {log_f!r}, {done_f!r}, {sent_bytes}\n"
+            "b = b''\n"
             "if os.path.isfile(lp):\n"
             "    with open(lp, 'rb') as f:\n"
-            "        f.seek(off); b = f.read(524288)\n"
-            "print(f'__MT_OFF__={off + len(b)}'); "
-            "b and print(b.decode('utf-8', 'replace'), end='' if b.endswith(b'\\n') else '\\n'); "
-            "os.path.isfile(dp) and len(b) < 524288 and print('__MT_EXIT__=' + open(dp).read().strip())"
-            "\""
+            "        f.seek(off)\n"
+            "        b = f.read(524288)\n"
+            "print(f'__MT_OFF__={off + len(b)}')\n"
+            "if b:\n"
+            "    print(b.decode('utf-8', 'replace'), end='' if b.endswith(b'\\n') else '\\n')\n"
+            "if os.path.isfile(dp) and len(b) < 524288:\n"
+            "    print('__MT_EXIT__=' + open(dp).read().strip())\n"
         )
+        remote_poll_cmd = f"python3 - <<'__MT_EOF__'\n{py_poll_src}__MT_EOF__"
         try:
             chk = subprocess.run(
-                [*mk_ssh(ep), py_poll],
+                [*mk_ssh(ep), remote_poll_cmd],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,

@@ -439,8 +439,10 @@ def main() -> int:
             endpoints = []
             succeeded = False
             try:
+                chosen_img = resolve_vast_docker_image(args.docker_image, cuda_max_good=cmax)
+                boot_wait_s = 260 if chosen_img.startswith("nvidia/cuda:") else 480
                 inst_id = _create_instance(oid, cuda_max_good=cmax, disk_gb=60, docker_image=args.docker_image)
-                endpoints = _wait_ssh_ready(inst_id, max_wait_s=260)
+                endpoints = _wait_ssh_ready(inst_id, max_wait_s=boot_wait_s)
                 _run_on_instance(endpoints, args, keep_gpu=args.keep_gpu)
                 drive_pushed = True
                 succeeded = True

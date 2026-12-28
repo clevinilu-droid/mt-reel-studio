@@ -8,7 +8,7 @@ from pathlib import Path
 
 from run_review_gpu import _create_instance, _find_offers_3tier, _wait_ssh_ready
 from vast_guard import blacklist_offer, destroy_instance, list_instances
-from vast_ssh import NO_WIN as _NO_WIN, is_bad_nvenc_error, is_ssh_boot_error
+from vast_ssh import NO_WIN as _NO_WIN, is_bad_nvenc_error, is_ssh_boot_error, resolve_vast_docker_image
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -55,8 +55,10 @@ def main() -> int:
         cand_id = 0
         eps: list[tuple[str, int]] = []
         try:
+            chosen_img = resolve_vast_docker_image(args.docker_image, cuda_max_good=cuda_max)
+            boot_wait_s = 260 if chosen_img.startswith("nvidia/cuda:") else 480
             cand_id = _create_instance(oid, cuda_max_good=cuda_max, disk_gb=60, docker_image=args.docker_image)
-            eps = _wait_ssh_ready(cand_id, max_wait_s=260)
+            eps = _wait_ssh_ready(cand_id, max_wait_s=boot_wait_s)
             # Lưu ý base CUDA image mới có thể chưa cài ffmpeg nên bỏ qua test ffmpeg nếu command chưa có, chỉ fail nếu ffmpeg có mà thiếu libnvidia-encode
             r = subprocess.run(
                 [
