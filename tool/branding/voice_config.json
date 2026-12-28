@@ -1,0 +1,34 @@
+{
+  "vi": {
+    "engine": "VieNeu-TTS",
+    "mode": "v3turbo",
+    "voice_name": "Ngọc Huyền",
+    "single_voice_for_all_roles": true,
+    "sample_rate": 48000,
+    "max_speed_soft": 1.45,
+    "max_speed_hard": 1.60,
+    "voice_gain": 1.30,
+    "bgm_duck_depth": 0.70,
+    "ambient_keep_ratio": 0.92,
+    "status": "APPROVED_PERMANENT"
+  },
+  "en": {
+    "engine": "NeuTTS-2E",
+    "model": "neuphonic/neutts-2e",
+    "codec": "neuphonic/neucodec",
+    "voice_name": "emily",
+    "emotion_mode": "hybrid_vocal_rms_plus_context",
+    "batch_size": 48,
+    "single_voice_for_all_roles": true,
+    "sample_rate": 48000,
+    "status": "APPROVED_TESTING_FULL_P1"
+  },
+  "ja": {
+    "subtitles_only": true,
+    "note": "No dubbed audio track; preserve ja.srt softsub only"
+  },
+  "ko": {
+    "subtitles_only": true,
+    "note": "No dubbed audio track; preserve ko.srt softsub only"
+  }
+}

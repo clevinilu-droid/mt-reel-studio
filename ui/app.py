@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,12 +27,83 @@ DOWNLOAD_DIR = ROOT_DIR / "Download"
 VAST_EXE = ROOT_DIR / ".venv" / "Scripts" / "vastai.exe"
 PY_EXE = ROOT_DIR / ".venv" / "Scripts" / "python.exe"
 
-GHCR_IMAGE = "ghcr.io/clevinilu-droid/mt-reel-vast:latest"
+GHCR_IMAGE = "pytorch/pytorch:2.7.0-cuda12.8-cudnn9-runtime"
 
 load_dotenv(ROOT_DIR / ".env")
 
-app = FastAPI(title="MT-Reel Studio UI v3", version="3.0.0")
+app = FastAPI(title="MT-Reel Studio UI v3", version="3.1.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+_CACHE: dict[str, tuple[float, Any]] = {}
+TASKS_DIR = Path.home() / ".gemini" / "antigravity" / "brain" / "51cb0cf3-fca2-4049-b8cf-4827988000c1" / ".system_generated" / "tasks"
+
+
+def _parse_live_task() -> dict[str, Any]:
+    """Đọc nhanh log tác vụ nền mới nhất (<5ms, không gọi CLI ngoài) để hiển thị thanh tiến độ."""
+    if not TASKS_DIR.exists():
+        return {"active": False, "title": "Chưa có tác vụ nền", "percent": 0, "stage": "Chờ lệnh", "detail": ""}
+    logs = sorted(TASKS_DIR.glob("task-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not logs:
+        return {"active": False, "title": "Chưa có tác vụ nền", "percent": 0, "stage": "Chờ lệnh", "detail": ""}
+    latest = logs[0]
+    age_s = max(0.0, time.time() - latest.stat().st_mtime)
+    # Read tail up to 32KB safely
+    size = latest.stat().st_size
+    with open(latest, "rb") as f:
+        if size > 32768:
+            f.seek(size - 32768)
+        tail = f.read().decode("utf-8", errors="replace")
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip()]
+    last_line = lines[-1] if lines else ""
+
+    inst_m = re.findall(r"#(\d{7,9})", tail)
+    inst_id = inst_m[-1] if inst_m else None
+    is_done = any(k in tail for k in ("[P3-STEP23-ALL-OK]", "[P3-TEST30M-AND-PULL-DONE]", "Verified destroyed", "[ALL-GPU-WORK-DONE]"))
+
+    pct = 5
+    stage = "Đang khởi tạo"
+    eta = ""
+    if "Trying offer" in tail or "create " in tail:
+        pct, stage = 5, "Đang thuê & khởi động GPU Vast.ai"
+    if "PUSH-OK" in tail or "BRIDGE-UP" in tail:
+        pct, stage = 12, "Đang đẩy video & script lên GPU"
+    m_norm = re.findall(r"time=(\d{2}):(\d{2}):(\d{2})", tail)
+    if m_norm and "[OK] Normalized" not in tail and "Step 3.1" not in tail:
+        h, m, s = map(int, m_norm[-1])
+        cur_s = h * 3600 + m * 60 + s
+        pct = min(32, 14 + int(cur_s / 8227 * 18))
+        stage = f"Bước 1 · Chuẩn hóa video 1080×1920 ({h:02d}:{m:02d}:{s:02d})"
+    if "[OK] Normalized" in tail:
+        pct, stage = 34, "Bước 2 · Dựng lưới nhân vật & khung blur"
+    m_sep = re.findall(r"(\d+)%\|[^|]*\|\s*(\d+)/(\d+)\s*\[[^\]]*<([^,\]]+)", tail)
+    if m_sep and "[OK] Step 3.1 done" not in tail:
+        p_s, cur_i, tot_i, eta_s = m_sep[-1]
+        pct = 36 + int(int(p_s) * 0.42)
+        stage = f"Bước 3.1 · Tách giọng & nhạc RoFormer ({cur_i}/{tot_i})"
+        eta = f"Còn ~{eta_s.strip()}"
+    if "[OK] Step 3.1 done" in tail:
+        pct, stage = 80, "Bước 3.2–3.4 · Bắt chữ hardsub, OCR & Audio-Snap"
+    if "PULL-OK" in tail or "BRIDGE-DOWN" in tail:
+        pct, stage = 92, "Đang tải kết quả về máy"
+    if "[P3-STEP23-ALL-OK]" in tail or "Verified destroyed" in tail:
+        pct, stage = 100, "Hoàn tất & đã hủy GPU an toàn"
+
+    return {
+        "active": (age_s < 180 and not is_done),
+        "done": is_done,
+        "task": latest.stem,
+        "instance_id": inst_id,
+        "percent": pct,
+        "stage": stage,
+        "eta": eta,
+        "age_sec": round(age_s, 1),
+        "last_line": last_line[-140:],
+    }
+
+
+@app.get("/api/live-progress")
+def live_progress():
+    return _parse_live_task()
 
 
 def _vast_key() -> str:
@@ -82,6 +154,8 @@ def _fmt_offer(x: dict[str, Any]) -> dict[str, Any]:
         "R": f"{rel:.1f}",
         "CUDA": f"{float(x.get('cuda_max_good') or 0):.1f}",
         "PCIE": f"{float(x.get('pcie_bw') or 0):.1f}",
+        "Down$/GB": f"{float(x.get('inet_down_cost') or 0):.4f}",
+        "Disk$/GB·mo": f"{float(x.get('storage_cost') or 0):.2f}",
     }
 
 
@@ -102,8 +176,11 @@ def index():
 
 
 @app.get("/api/vast/status")
-def vast_status():
-    """Return account balance/email (no API key exposed) and active instances."""
+def vast_status(refresh: int = Query(0)):
+    """Return account balance/email (no API key exposed) and active instances (cached 20s)."""
+    now = time.time()
+    if not refresh and "vast_status" in _CACHE and now - _CACHE["vast_status"][0] < 20.0:
+        return _CACHE["vast_status"][1]
     user_data = _run_vast(["show", "user"], raw_json=True)
     credit = float(user_data["credit"]) if isinstance(user_data, dict) and user_data.get("credit") is not None else None
     email = user_data.get("email") if isinstance(user_data, dict) else None
@@ -122,19 +199,21 @@ def vast_status():
                 "Label": x.get("label") or "",
             })
 
-    return {
+    res_obj = {
         "credit": credit,
         "email": email,
         "image": GHCR_IMAGE,
         "instances": instances,
     }
+    _CACHE["vast_status"] = (time.time(), res_obj)
+    return res_obj
 
 
 @app.get("/api/vast/offers")
 def vast_offers(
     preset: str = Query("balanced"),
-    min_vram: int = Query(12),
-    max_dph: float = Query(0.25),
+    min_vram: int = Query(16),
+    max_dph: float = Query(0.20),
     min_disk: int = Query(45),
     min_down: int = Query(200),
     exclude_cn: bool = Query(True),
@@ -144,7 +223,7 @@ def vast_offers(
         f"gpu_ram>={min_vram}",
         "num_gpus=1",
         "gpu_frac=1",
-        "compute_cap>=860",
+        "compute_cap>=890",
         "gpu_name notin [A100_SXM4,A100_PCIE,H100_SXM,H100_PCIE,H200]",
         "verified=True",
         "reliability>0.97",
@@ -154,15 +233,18 @@ def vast_offers(
         "pcie_bw>=5",
         f"inet_down>={min_down}",
         "inet_up>=100",
+        "inet_down_cost<=0.01",
+        "inet_up_cost<=0.01",
+        "storage_cost<=0.4",
         f"disk_space>={min_disk}",
         "direct_port_count>=1",
         f"dph<={max_dph}",
         "rented=False",
     ]
     if preset == "fast":
-        parts.append("dlperf>=40")
+        parts.append("dlperf>=38")
     else:
-        parts.append("dlperf>=22")
+        parts.append("dlperf>=30")
 
     if preset == "asia":
         parts.append("geolocation in [VN,TH,SG,JP,TW,KR,MY,HK]")
@@ -170,9 +252,13 @@ def vast_offers(
         parts.append("geolocation notin [CN]")
 
     query_str = " ".join(parts)
-    sort_by = "dlperf-" if preset == "fast" else "dph_total"
-    raw_offers = _run_vast(["search", "offers", query_str, "-o", sort_by, "--limit", str(limit)], raw_json=True)
-    offers = [_fmt_offer(x) for x in raw_offers] if isinstance(raw_offers, list) else []
+    sort_by = "dlperf-" if preset == "fast" else "dlperf_per_dphtotal-"
+    raw_offers = _run_vast(["search", "offers", query_str, "-o", sort_by, "--limit", str(max(limit * 3, 30))], raw_json=True)
+    offers = [
+        _fmt_offer(x)
+        for x in (raw_offers if isinstance(raw_offers, list) else [])
+        if float(x.get("dph_total") or 999.0) <= max_dph
+    ][:limit]
     return {"query": query_str, "sort": sort_by, "count": len(offers), "offers": offers}
 
 

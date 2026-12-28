@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>MT-Reel Studio v3 — Điều Khiển & Chọn GPU</title>
-  <link rel="stylesheet" href="/static/style.css?v=3" />
+  <link rel="stylesheet" href="/static/style.css?v=4" />
 </head>
 <body>
   <header class="topbar">
@@ -17,8 +17,8 @@
     </div>
 
     <nav class="tabs">
-      <button class="tab active" data-tab="vast">☁️ Vast.ai & Chọn GPU</button>
-      <button class="tab" data-tab="pipeline">🎬 Tiến Độ 5 Bước</button>
+      <button class="tab active" data-tab="pipeline">🎬 Tiến Độ Trực Tiếp</button>
+      <button class="tab" data-tab="vast">☁️ Vast.ai & Chọn GPU</button>
       <button class="tab" data-tab="storage">📁 Kho Phim & Drive</button>
       <button class="tab" data-tab="docs">📖 Quy Trình Chuẩn</button>
     </nav>
@@ -30,8 +30,29 @@
   </header>
 
   <main class="container">
-    <!-- TAB 1: VAST.AI & GPU PICKER -->
-    <section id="tab-vast" class="view active">
+    <!-- TAB 1: TIẾN ĐỘ TRỰC TIẾP & 5 BƯỚC -->
+    <section id="tab-pipeline" class="view active">
+      <div class="card live-card" id="liveProgressCard">
+        <div class="section-head" style="margin-bottom:10px;">
+          <div>
+            <h2 id="liveStageTitle">⚡ Đang kiểm tra tác vụ...</h2>
+            <p class="muted" id="liveMetaLine">--</p>
+          </div>
+          <div class="live-pct" id="livePctText">0%</div>
+        </div>
+        <div class="pbar-track">
+          <div class="pbar-fill" id="livePctBar" style="width:0%"></div>
+        </div>
+        <div class="live-log" id="liveLastLog">Đang đồng bộ log...</div>
+      </div>
+
+      <div id="projectsContainer" class="projects-stack">
+        <div class="empty-box">Đang quét tiến độ dự án...</div>
+      </div>
+    </section>
+
+    <!-- TAB 2: VAST.AI & GPU PICKER -->
+    <section id="tab-vast" class="view">
       <div class="status-banner" id="runningInstancesCard">
         <div class="section-head">
           <div>
@@ -61,13 +82,13 @@
         <div class="filter-bar">
           <label>VRAM &ge;
             <select id="fVram">
-              <option value="12" selected>12 GB (Đủ dùng RoFormer/TTS)</option>
-              <option value="16">16 GB (RTX 4060Ti / 5060Ti)</option>
+              <option value="12">12 GB (Tối thiểu RoFormer/TTS)</option>
+              <option value="16" selected>16 GB (RTX 5070Ti / 4080)</option>
               <option value="24">24 GB (RTX 3090 / 4090)</option>
             </select>
           </label>
           <label>Giá tối đa ($/giờ)
-            <input type="number" id="fMaxDph" value="0.25" step="0.02" min="0.05" max="2.0" />
+            <input type="number" id="fMaxDph" value="0.20" step="0.01" min="0.05" max="2.0" />
           </label>
           <label>Ổ đĩa &ge; (GB)
             <input type="number" id="fMinDisk" value="45" step="5" min="30" max="500" />
@@ -106,13 +127,6 @@
             </tbody>
           </table>
         </div>
-      </div>
-    </section>
-
-    <!-- TAB 2: TIẾN ĐỘ 5 BƯỚC -->
-    <section id="tab-pipeline" class="view">
-      <div id="projectsContainer" class="projects-stack">
-        <div class="empty-box">Đang quét tiến độ dự án...</div>
       </div>
     </section>
 
@@ -167,6 +181,6 @@
   </div>
 
   <div id="toast" class="toast"></div>
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

@@ -1,0 +1,1 @@
+CreateObject("WScript.Shell").Run """C:\Users\YOGA PRO\AppData\Local\Microsoft\WinGet\Packages\Rclone.Rclone_Microsoft.Winget.Source_8wekyb3d8bbwe\rclone-v1.76.0-windows-amd64\rclone.exe"" mount gdrive:MT-Video G: --vfs-cache-mode writes --volname MT-Video-Drive --dir-cache-time 5m --poll-interval 30s", 0, False

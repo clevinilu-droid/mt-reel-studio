@@ -10,7 +10,9 @@ function toast(msg) {
   setTimeout(() => el.classList.remove("show"), 3500);
 }
 
-// Tab switching
+let offersLoaded = false;
+
+// Tab switching (lazy-load heavy endpoints only when opened)
 document.querySelectorAll(".tab").forEach((btn) => {
   btn.addEventListener("click", () => {
     document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
@@ -18,6 +20,10 @@ document.querySelectorAll(".tab").forEach((btn) => {
     btn.classList.add("active");
     $(`tab-${btn.dataset.tab}`).classList.add("active");
     if (btn.dataset.tab === "pipeline" || btn.dataset.tab === "storage") loadProjects();
+    if (btn.dataset.tab === "vast") {
+      loadVastStatus();
+      if (!offersLoaded) { offersLoaded = true; loadOffers(); }
+    }
     if (btn.dataset.tab === "docs") loadDocs();
   });
 });
@@ -45,9 +51,9 @@ document.querySelectorAll(".btn.preset").forEach((btn) => {
   });
 });
 
-async function loadVastStatus() {
+async function loadVastStatus(force = false) {
   try {
-    const res = await fetch("/api/vast/status");
+    const res = await fetch(force ? "/api/vast/status?refresh=1" : "/api/vast/status");
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Lỗi Vast.ai");
 
@@ -234,12 +240,14 @@ async function loadProjects() {
       const partsHtml = proj.parts.map((p) => {
         const s3Done = p.has_zh_synced && p.has_vocals && p.has_instr;
         const s3Part = p.has_zh_raw || p.has_test_10m;
+        const pctPart = Math.round(([p.step1_norm, p.step2_done, s3Done, p.has_vi_srt, p.outputs.length > 0].filter(Boolean).length / 5) * 100);
         return `
           <div style="margin-top:14px;">
-            <div class="section-head" style="margin-bottom:8px;">
-              <div><b>Phần ${p.part}</b></div>
+            <div class="section-head" style="margin-bottom:4px;">
+              <div><b>Phần ${p.part}</b> <span class="muted">(${pctPart}%)</span></div>
               ${p.has_test_10m ? `<span class="badge blue">Có bản test 10 phút</span>` : ""}
             </div>
+            <div class="pbar-track sm"><div class="pbar-fill" style="width:${pctPart}%"></div></div>
             <div class="steps-grid">
               <div class="step-box ${p.step1_norm ? "done" : ""}">
                 <div class="step-title">Bước 1 · Chuẩn Hóa Nguồn ${p.step1_norm ? "✅" : "⏳"}</div>
@@ -322,11 +330,28 @@ async function loadDocs() {
   $("docContent").textContent = data.content || "Chưa có tài liệu.";
 }
 
-$("btnRefreshStatus").addEventListener("click", loadVastStatus);
+async function loadLiveProgress() {
+  try {
+    const res = await fetch("/api/live-progress");
+    if (!res.ok) return;
+    const d = await res.json();
+    $("liveStageTitle").textContent = (d.active ? "⚡ " : d.done ? "✅ " : "⏸️ ") + (d.stage || "Chờ tác vụ");
+    const gpuTxt = d.instance_id ? `GPU #${d.instance_id}` : "Local";
+    const etaTxt = d.eta ? ` · ${d.eta}` : "";
+    $("liveMetaLine").textContent = `${gpuTxt} · ${d.task || "--"}${etaTxt}`;
+    $("livePctText").textContent = `${d.percent || 0}%`;
+    $("livePctBar").style.width = `${d.percent || 0}%`;
+    $("liveLastLog").textContent = d.last_line || "";
+  } catch (_) {}
+}
+
+$("btnRefreshStatus").addEventListener("click", () => loadVastStatus(true));
 $("btnSearchOffers").addEventListener("click", loadOffers);
 $("btnReloadProjects").addEventListener("click", loadProjects);
 $("btnReloadDrive").addEventListener("click", loadDrive);
 
-loadVastStatus();
-loadOffers();
+loadLiveProgress();
 loadProjects();
+setTimeout(loadVastStatus, 400);
+setInterval(loadLiveProgress, 3000);
+setInterval(loadProjects, 15000);

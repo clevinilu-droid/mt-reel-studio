@@ -3,6 +3,9 @@
 .env.*
 *.key
 *.pem
+youtube_client_secret*.json
+youtube_token*.json
+secrets/
 _tunnel.log
 _tunnel_url.txt
 
@@ -20,6 +23,10 @@ pyvideotrans/
 node_modules/
 docs/
 data/
+models/
+scratch/
+_handoff/
+_tmp_tar/
 DANH_SACH_PHIM*
 hongguo-downloader-*.exe
 *.mp4

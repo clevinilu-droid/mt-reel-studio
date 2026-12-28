@@ -9,10 +9,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
     AUDIO_SEPARATOR_MODEL_DIR=/opt/audio-separator-models \
     UV_LINK_MODE=copy
 
-# 1. System tools + FFmpeg 8.1 static (NVENC + libass + gblur) + rclone + OpenSSH
+# 1. System tools + FFmpeg 8.1 static (NVENC + libass + gblur) + rclone + OpenSSH + espeak-ng
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget xz-utils unzip git libsndfile1 \
-    libgl1 libglib2.0-0 openssh-server tmux htop nano \
+    libgl1 libglib2.0-0 openssh-server tmux htop nano espeak-ng \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /var/run/sshd \
     && curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.1-latest-linux64-gpl-8.1.tar.xz" -o /tmp/ffmpeg.tar.xz \
@@ -43,6 +43,12 @@ RUN git clone --depth 1 https://github.com/jianchang512/pyvideotrans.git /opt/py
     && cd /opt/pyvideotrans \
     && uv python install 3.10 \
     && uv sync --no-dev \
+    && uv cache clean
+
+# 5. Pre-install NeuTTS-2E isolated Python 3.10 venv with pinned torchao==0.10.0 (for English emily/sophie dubbing)
+RUN uv venv --system-site-packages --python 3.10 /opt/neutts_venv \
+    && uv pip install --python /opt/neutts_venv/bin/python --no-cache neutts soundfile "torchao==0.10.0" \
+    && /opt/neutts_venv/bin/python -c "from neutts import NeuTTS2E; print('NEUTTS2E_OK')" \
     && uv cache clean
 
 WORKDIR /workspace

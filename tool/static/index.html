@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MT-Reel Auto Tool</title>
+  <link rel="stylesheet" href="/static/style.css?v=16" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">MT</div>
+      <div>
+        <div class="title">MT-Reel Auto Tool</div>
+        <div class="sub">Phim Full (MT Reel) · Review Phim (MT Review)</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="pill" id="agyPill">
+        <span>👤 <b id="agyAccount">Đang kiểm tra...</b></span>
+        <span class="sep">·</span>
+        <span>🤖 <b id="agyModel">Orchestrator (Carbon)</b></span>
+        <span class="sep">·</span>
+        <span>📊 <b id="agyQuota">--</b></span>
+      </div>
+      <button class="btn ghost icon-sm" id="btnRefreshAgy" title="Làm mới tài khoản & quota">🔄</button>
+      <button class="btn warn-btn" id="btnAgyLogin">🔑 Đổi TK agy</button>
+      <button class="btn notify-btn" id="btnNotify" type="button" title="Bật/tắt thông báo trình duyệt khi xong từng phần hoặc từng chặng">🔔 Bật thông báo</button>
+      <button class="btn ghost icon-sm" id="btnTestNotify" type="button" title="Bấm thử hiển thị popup thông báo trình duyệt góc màn hình">🧪</button>
+      <div class="pill" id="gpuPill">🖥️ <b>0 GPU</b></div>
+      <div class="pill" id="timerPill">⏱️ <b>00:00</b></div>
+      <button class="btn danger" id="btnAbort" disabled>⛔ Dừng & Hủy GPU</button>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="notify-callout hidden" id="notifyCallout">
+      <span>🔔 <b>Nhận thông báo tự động trên góc màn hình:</b> Bấm bật 1 lần để trình duyệt tự báo mỗi khi xong từng phần (R1/R2/R3/R4), xong chặng, hoặc hoàn tất toàn bộ video.</span>
+      <button class="btn primary sm" id="btnNotifyBanner" type="button">🔔 Bật thông báo ngay</button>
+    </div>
+
+    <!-- TAB SWITCHER -->
+    <nav class="tabs-bar" aria-label="Chế độ sản xuất">
+      <button class="tab-btn active" id="tabBtnFull">🎬 Phim Full (MT Reel)</button>
+      <button class="tab-btn" id="tabBtnReview">🎙️ Review Phim (MT Review)</button>
+    </nav>
+
+    <!-- ================= TAB 1: PHIM FULL ================= -->
+    <div id="paneFull" class="tab-pane">
+      <!-- SETUP CARD -->
+      <section class="card setup-card">
+        <div class="source-row">
+          <div class="source-label">📁 Thư mục phim gốc</div>
+          <div class="source-controls">
+            <input id="inpFolder" type="text" placeholder="Chọn thư mục chứa các tập .mp4..." readonly />
+            <span class="meta-badge" id="folderMeta">--</span>
+            <button class="btn secondary" id="btnBrowse">📂 Chọn folder...</button>
+            <select id="selQuickSource" title="Chọn nhanh từ Download/"></select>
+            <button class="btn secondary" id="btnPreview" title="Xem khung mẫu kiểm tra logo">👁️ Xem mẫu</button>
+          </div>
+        </div>
+
+        <div class="grid-meta">
+          <label class="field">
+            <span>🏷️ Tên dự án</span>
+            <input id="inpSeries" placeholder="019_TenPhim" />
+          </label>
+          <label class="field">
+            <span>🎬 Slug file thành phẩm</span>
+            <input id="inpSlug" placeholder="TenPhim" />
+          </label>
+          <label class="field">
+            <span>📦 Phần</span>
+            <input id="inpParts" value="P1" />
+          </label>
+          <label class="field">
+            <span>🤖 Model agy</span>
+            <select id="selModel">
+              <option value="gemini-pro-orchestrator" selected>Orchestrator (Carbon)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="toggles-row">
+          <label class="toggle stage-pick" title="Chọn chặng bắt đầu (khi nối tiếp phim đã xong Chặng 1)">
+            <span>▶️ Từ:</span>
+            <select id="selStartStage">
+              <option value="C1" selected>C1 · Từ đầu</option>
+              <option value="C2">C2 · Dịch & Audit</option>
+              <option value="C3">C3 · Dub & Render</option>
+              <option value="C4">C4 · SEO & Drive</option>
+            </select>
+          </label>
+          <label class="toggle"><input type="checkbox" id="ckAutoIdentify" checked /><span>🧠 Tự nhận diện (poster + .txt)</span></label>
+          <label class="toggle"><input type="checkbox" id="ckDelogo" /><span>✂️ Xóa logo góc trên trái</span></label>
+          <label class="toggle"><input type="checkbox" id="ckSkipCh0" checked /><span>⏭️ Bỏ qua Test bản quyền</span></label>
+          <label class="toggle"><input type="checkbox" id="ckShorts" /><span>📱 Cắt Shorts / TikTok</span></label>
+          <label class="toggle"><input type="checkbox" id="ckShutdown" /><span>⏻ Tự tắt máy khi xong</span></label>
+          <button class="btn secondary" id="btnAddQueue" title="Xếp phần này chạy nối tiếp sau tác vụ hiện tại">➕ Hàng đợi</button>
+          <button class="btn primary" id="btnStart">▶ CHẠY TỪ A→Z</button>
+        </div>
+      </section>
+
+      <!-- QUEUE & MERGE COMPACT ROW -->
+      <section class="qm-grid">
+        <div class="card qm-card">
+          <div class="qm-head">
+            <b>📋 Hàng đợi nối tiếp (<span id="queueCount">0</span>)</b>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button class="btn secondary sm" id="btnQueueBrowse" title="Chọn trực tiếp folder gốc của phần tiếp theo để thêm vào hàng đợi">📂 Thêm folder...</button>
+              <button class="btn ghost sm" id="btnClearQueue" title="Xóa toàn bộ hàng đợi">Xóa hết</button>
+            </div>
+          </div>
+          <div class="queue-list" id="queueList">
+            <div class="qm-empty">Chưa có phần nào chờ. Bấm <b>📂 Thêm folder...</b> ngay đây để xếp các phần tiếp theo.</div>
+          </div>
+        </div>
+
+        <div class="card qm-card">
+          <div class="qm-head">
+            <b>🎬 Gộp nhiều phần thành 1 Video Full (0đ GPU)</b>
+            <button class="btn ghost sm" id="btnRefreshSeries" title="Tải lại danh sách dự án">🔄</button>
+          </div>
+          <div class="merge-row">
+            <select id="selMergeSeries" title="Chọn dự án trong projects/"></select>
+            <input id="inpMergeParts" placeholder="P7,P8" title="Các phần cần gộp, cách nhau dấu phẩy" />
+            <label class="toggle sm-toggle"><input type="checkbox" id="ckMergeDrive" checked /><span>☁️ Drive</span></label>
+            <button class="btn secondary" id="btnMergeParts">🎬 Gộp Full</button>
+          </div>
+          <div class="merge-status" id="mergeStatus">Sẵn sàng gộp lossless (.mp4 + .vi.srt + Chapters)</div>
+          <pre class="merge-chapters hidden" id="mergeChapters"></pre>
+        </div>
+      </section>
+
+      <!-- 5 STAGES PROGRESS -->
+      <section class="stages-grid" id="stagesGrid"></section>
+    </div>
+
+    <!-- ================= TAB 2: REVIEW PHIM ================= -->
+    <div id="paneReview" class="tab-pane hidden">
+      <section class="card setup-card">
+        <div class="source-row">
+          <div class="source-label">🎞️ Nguồn phim Review (chọn folder phim gốc hoặc dự án sẵn có)</div>
+          <div class="review-source-row">
+            <select id="selRevQuickSource" title="Chọn nhanh folder phim gốc trong Download/"><option value="">-- Chọn nhanh từ Download/ --</option></select>
+            <input id="inpRevFolder" type="text" placeholder="Đường dẫn folder phim gốc (tự nhận diện toàn bộ)" readonly />
+            <button class="btn secondary" id="btnRevBrowseFolder">📂 Chọn folder gốc...</button>
+            <select id="selRevSeries" title="Chọn dự án trong projects/"></select>
+            <input id="inpRevParts" value="P1" placeholder="P1 hoặc P1-P12 (cuốn chiếu)" title="Phần cần Review (vd: P1, P1,P2 hoặc P1-P12)" />
+            <button class="btn secondary" id="btnRevInspect">🔍 Đo &amp; Tính tỷ lệ</button>
+          </div>
+          <div class="rev-badges" id="revSourceBadges"></div>
+        </div>
+
+        <!-- AUTO RATIO BANNER -->
+        <div class="ratio-banner" id="revRatioBanner">
+          <div class="ratio-pill" id="revRatioBadge">TỶ LỆ CHUẨN · &lt; 3h → 1:3 · ≥ 3h → 1:4</div>
+          <div class="ratio-metrics">
+            <span>⏱️ Phim gốc: <b id="revSourceDurTxt">-- phút</b></span>
+            <span class="sep">·</span>
+            <span>🎯 Mục tiêu Review: <b id="revTargetTxt">-- phút</b></span>
+            <span class="sep">·</span>
+            <span>📝 Ước lượng: <b id="revWordsTxt">-- từ / -- câu đơn</b></span>
+          </div>
+        </div>
+
+        <!-- ROW 2: DURATION & OUTPUT -->
+        <div class="grid-meta rev-grid-meta">
+          <label class="field">
+            <span>📏 Chế độ thời lượng</span>
+            <select id="selRevDurMode">
+              <option value="auto" selected>Tự động (&lt; 3h: 1:3 · ≥ 3h: 1:4)</option>
+              <option value="ratio_1_4">Ép tỷ lệ 1:4 (Gộp bộ dài / nhiều phần)</option>
+              <option value="ratio_1_3">Ép tỷ lệ 1:3</option>
+              <option value="test_5m">Test nhanh 5 phút đầu</option>
+              <option value="custom">Tùy chỉnh số phút</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>⏳ Phút Review</span>
+            <input id="inpRevCustomMin" type="number" step="0.5" min="1" value="20" disabled />
+          </label>
+          <label class="field">
+            <span>📁 Thư mục Review</span>
+            <input id="inpRevDir" placeholder="REVIEW_P1" />
+          </label>
+          <label class="field">
+            <span>🎬 Tên file MP4 xuất</span>
+            <input id="inpRevOutName" placeholder="TenPhim_P1_Review.mp4" />
+          </label>
+        </div>
+
+        <!-- ROW 3: SCRIPT, VOICE, MODEL & LAYOUT LOCK -->
+        <div class="grid-meta rev-grid-meta2">
+          <label class="field">
+            <span>📜 Kịch bản JSON sẵn có (cho Dry-run / R3)</span>
+            <select id="selRevScriptJson">
+              <option value="">-- Tự tạo mới ở R2 (agy) --</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🗣️ Giọng đọc Review</span>
+            <select id="selRevVoice">
+              <option value="Ngọc Huyền" selected>Ngọc Huyền (VieNeu-TTS v3 Turbo · 1.00x)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🎵 Nhạc nền (10 thể loại · 0% Content ID)</span>
+            <select id="selRevBgmMode">
+              <option value="auto" selected>Tự chọn 2–3 bản hợp tông theo trường đoạn lớn</option>
+              <option value="chill">Đời thường · Kể chuyện (Morning)</option>
+              <option value="tension">Đấu trí · Bí ẩn · Trinh thám (Apprehensive at Best)</option>
+              <option value="action">Vượt khó · Bứt phá · Cảm xúc (Rain Fuse)</option>
+              <option value="emotional">Cảm động · Bi thương sâu (Heartbreaking)</option>
+              <option value="comedy">Cà khịa · Phản đòn thông minh (Retro)</option>
+              <option value="fun">Hài vui nhộn · Đời thường (Local Elevator)</option>
+              <option value="epic">Hào hùng sử thi · Chiến thần (Scipio Africanus)</option>
+              <option value="epic_modern">Hành động hiện đại · Điệp vụ (Orchestral Mission)</option>
+              <option value="oriental">Cổ trang · Dân quốc bi tráng (Kowloon Walled City)</option>
+              <option value="oriental_calm">Cổ trang đời thường êm ái (Chinese Tea)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🎤 Mẫu giọng Clone WAV (tùy chọn)</span>
+            <div class="inline-pick">
+              <input id="inpRevCloneWav" placeholder="Để trống = dùng preset Ngọc Huyền" />
+              <button class="btn secondary sm" id="btnRevBrowseWav" type="button">📂 WAV...</button>
+            </div>
+          </label>
+          <label class="field">
+            <span>📐 Khung dọc lấy hình</span>
+            <select id="selRevCropH">
+              <option value="1800" selected>Cắt đáy 1800px → 648×1080 (có dải AI đáy)</option>
+              <option value="1920">Giữ Full 1920px → 608×1080 (phim sạch đáy)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🤖 Model agy</span>
+            <select id="selRevModel">
+              <option value="gemini-pro-orchestrator" selected>Orchestrator (Carbon)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>🧠 Mức suy luận (Effort)</span>
+            <select id="selRevEffort">
+              <option value="high" selected>High (Chuẩn phiên chính)</option>
+              <option value="xhigh">XHigh (Tối đa)</option>
+              <option value="medium">Medium (Tiết kiệm)</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="rev-layout-lock">
+          <span>🖼️ Chuẩn hình &amp; âm mặc định v3:</span>
+          <code id="revLayoutLockCode">Cách 2 · crop=1080:1800:0:0 → 648×1080 (16:9 SAR 1:1) · giữ chữ Trung · Watermark MT REVIEW trượt liên tục trong khung · Đọc "Em Ti Rì viu"</code>
+        </div>
+
+        <div class="toggles-row">
+          <label class="toggle stage-pick">
+            <span>▶️ Từ:</span>
+            <select id="selRevStartStage">
+              <option value="R1" selected>R1 · Nguồn &amp; Transcript</option>
+              <option value="R2">R2 · Kịch bản &amp; Dry-run</option>
+              <option value="R3">R3 · Render GPU</option>
+              <option value="R4">R4 · QC &amp; SEO Drive</option>
+            </select>
+          </label>
+          <label class="toggle"><input type="checkbox" id="ckRevMergeAll" /><span>🔗 Tự gộp Full ở bước cuối cùng (sau khi xuất &amp; QC riêng từng phần)</span></label>
+          <label class="toggle"><input type="checkbox" id="ckRevKeepGpu" /><span>🖥️ Giữ GPU sau render (--keep-gpu)</span></label>
+          <label class="toggle"><input type="checkbox" id="ckRevShutdown" /><span>⏻ Tự tắt máy khi xong</span></label>
+          <button class="btn secondary" id="btnRevDryRun" title="Kiểm định câu đơn <=25 từ, shot 1:1 & xem overlay ($0 GPU)">🧪 Kiểm định khô ($0 GPU)</button>
+          <button class="btn ghost sm" id="btnRevPreviewPrompt" type="button" title="Xem toàn bộ lệnh &amp; siêu prompt sẽ gửi cho agy CLI">👁️ Xem prompt gửi agy</button>
+          <button class="btn warn-btn" id="btnRevRenderDirect" title="Chạy thẳng run_review_gpu.py trên kịch bản JSON đã chọn (không tốn agy CLI)">🚀 Render GPU trực tiếp (R3)</button>
+          <button class="btn primary" id="btnRevStart">▶ CHẠY REVIEW A→Z (agy giám sát)</button>
+        </div>
+
+        <pre class="dryrun-box hidden" id="revDryRunBox"></pre>
+      </section>
+
+      <!-- FINAL STEP: MERGE COMPLETED REVIEW PARTS (0đ GPU) -->
+      <section class="card qm-card" id="revMergeCard">
+        <div class="qm-head">
+          <b>🎬 Bước Cuối Cùng: Gộp / Gộp Lại Các Phần Review Thành 1 Video Full (0đ GPU · Giữ nguyên từng phần lẻ)</b>
+          <button class="btn ghost sm" id="btnRevRefreshSeries" type="button" title="Làm mới danh sách phần đã xong">🔄</button>
+        </div>
+        <div class="merge-row">
+          <select id="selRevMergeSeries" title="Chọn dự án cần gộp Review"></select>
+          <input id="inpRevMergeParts" placeholder="P1-P12 hoặc P1,P2,P3" title="Các phần Review đã xong cần gộp (vd: P1-P12 hoặc P1,P2)" />
+          <label class="toggle sm-toggle"><input type="checkbox" id="ckRevMergeDrive" checked /><span>☁️ Drive</span></label>
+          <button class="btn secondary" id="btnRevMergeParts" type="button">🎬 Gộp Review Full (Bước cuối)</button>
+        </div>
+        <div class="merge-status" id="revMergeStatus">Mỗi phần luôn lưu riêng ở REVIEW_P1..PN — sửa lẻ phần nào xong bấm đây gộp lại lossless trong ~15s (0đ GPU)</div>
+        <pre class="merge-chapters hidden" id="revMergeChapters"></pre>
+      </section>
+
+      <!-- SCRIPTS CONFIG CARD (SHARED vs PRIVATE) -->
+      <section class="card qm-card" id="revScriptsCard">
+        <div class="qm-head">
+          <b>⚙️ Cấu hình Scripts Dùng Chung &amp; Dùng Riêng cho Review</b>
+          <button class="btn ghost sm" id="btnToggleScripts">Thu gọn ▾</button>
+        </div>
+        <div class="scripts-grid" id="revScriptsGrid">
+          <div class="script-col">
+            <div class="sc-title">🔗 Scripts Dùng Chung (Phim Full + Review)</div>
+            <div class="sc-list" id="revSharedList"></div>
+          </div>
+          <div class="script-col">
+            <div class="sc-title">🎙️ Scripts &amp; Assets Dùng Riêng (MT Review)</div>
+            <div class="sc-list" id="revPrivateList"></div>
+            <div class="sc-sub-title">🚫 Không dùng cho Review (tiết kiệm GPU)</div>
+            <div class="sc-skip-list" id="revFullOnlyList"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- LIVE PER-PART REVIEW DASHBOARD -->
+      <section class="card rev-board-card hidden" id="revBoardCard"></section>
+
+      <!-- 4 REVIEW STAGES PROGRESS -->
+      <section class="review-stages-grid" id="reviewStagesGrid"></section>
+    </div>
+
+    <!-- VAST.AI LIVE DETAIL CARD (SHARED ACROSS TABS) -->
+    <section class="card vast-card hidden" id="vastDetailCard"></section>
+
+    <!-- LIVE ACTIVITY & TRANSFER CARD (SHARED ACROSS TABS) -->
+    <section class="card live-card hidden" id="liveActivityCard"></section>
+
+    <!-- COMPACT STATUS & LOG (SHARED ACROSS TABS) -->
+    <section class="card status-bar">
+      <div class="status-head">
+        <span class="dot" id="statusDot"></span>
+        <b id="actionText">Sẵn sàng</b>
+        <button class="btn ghost sm" id="btnToggleLog">Log ▾</button>
+      </div>
+      <pre class="log-box hidden" id="logBox"></pre>
+    </section>
+  </main>
+
+  <!-- PREVIEW MODAL -->
+  <div class="modal hidden" id="previewModal">
+    <div class="modal-box">
+      <div class="modal-head">
+        <b>Khung mẫu (kiểm tra logo góc trên trái)</b>
+        <button class="btn ghost sm" id="btnClosePreview">✕</button>
+      </div>
+      <img id="previewImg" alt="Preview" />
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=19"></script>
+</body>
+</html>

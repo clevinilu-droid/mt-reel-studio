@@ -21,11 +21,11 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 
 def _pick_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    """Chọn font đậm có sẵn trên Windows/Linux để vẽ huy hiệu HOT và P1/P2."""
+    """Chọn font sans-serif đậm hiện đại có sẵn trên Windows/Linux để vẽ huy hiệu HOT và P1/P2."""
     candidates = [
-        r"C:\Windows\Fonts\impact.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
         r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\calibrib.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     ]
     for path in candidates:
@@ -40,14 +40,14 @@ def _draw_badge(
     center_xy: tuple[int, int],
     fill_rgba: tuple[int, int, int, int],
     text_rgb: tuple[int, int, int],
-    border_rgba: tuple[int, int, int, int],
+    border_rgba: tuple[int, int, int, int] | None,
     font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
-    pad_x: int = 34,
+    pad_x: int = 38,
     pad_y: int = 16,
-    radius: int = 18,
+    radius: int = 28,
     tilt_deg: float = 0.0,
 ) -> None:
-    """Vẽ huy hiệu có bóng đổ + viền rõ nét, không che vùng trung tâm."""
+    """Vẽ huy hiệu phẳng hiện đại (matte + bóng mềm nhẹ, không kính/bevel 3D)."""
     dummy = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
     d = ImageDraw.Draw(dummy)
     bbox = d.textbbox((0, 0), text, font=font)
@@ -56,28 +56,28 @@ def _draw_badge(
 
     bw = tw + pad_x * 2
     bh = th + pad_y * 2
-    margin = 28
+    margin = 30
     stamp = Image.new("RGBA", (bw + margin * 2, bh + margin * 2), (0, 0, 0, 0))
-    sd = ImageDraw.Draw(stamp)
-
-    # Bóng đổ mềm phía sau huy hiệu
-    sd.rounded_rectangle(
-        [margin + 4, margin + 8, margin + bw + 4, margin + bh + 8],
+    shadow_layer = Image.new("RGBA", stamp.size, (0, 0, 0, 0))
+    sh = ImageDraw.Draw(shadow_layer)
+    sh.rounded_rectangle(
+        [margin, margin + 6, margin + bw, margin + bh + 6],
         radius=radius,
-        fill=(0, 0, 0, 175),
+        fill=(0, 0, 0, 130),
     )
-    # Nền + viền huy hiệu
+    shadow_layer = shadow_layer.filter(ImageFilter.GaussianBlur(radius=8))
+    stamp = Image.alpha_composite(stamp, shadow_layer)
+
+    sd = ImageDraw.Draw(stamp)
     sd.rounded_rectangle(
         [margin, margin, margin + bw, margin + bh],
         radius=radius,
         fill=fill_rgba,
-        outline=border_rgba,
-        width=5,
+        outline=border_rgba if border_rgba else None,
+        width=0,
     )
-    # Căn chữ chính xác theo textbbox
     tx = margin + (bw - tw) // 2 - bbox[0]
     ty = margin + (bh - th) // 2 - bbox[1]
-    sd.text((tx + 2, ty + 3), text, font=font, fill=(0, 0, 0, 140))
     sd.text((tx, ty), text, font=font, fill=text_rgb + (255,))
 
     if tilt_deg:
@@ -122,33 +122,33 @@ def build_thumbnails(poster_path: Path, part_label: str, out_dir: Path) -> tuple
     canvas = Image.alpha_composite(canvas, shadow)
     canvas.alpha_composite(fg, (fg_x, 0))
 
-    # Vẽ 2 huy hiệu to rõ ở 2 khoảng trống trên-trái và trên-phải (không đè mặt nhân vật & không đè thời lượng YouTube)
-    font_big = _pick_font(124)
+    # Vẽ 2 huy hiệu phẳng hiện đại (matte streaming style, không kính/viền 3D) ở 2 góc trên
+    font_big = _pick_font(104)
     _draw_badge(
         canvas,
         "HOT",
-        center_xy=(198, 132),
-        fill_rgba=(225, 24, 24, 248),
+        center_xy=(185, 112),
+        fill_rgba=(229, 9, 20, 255),
         text_rgb=(255, 255, 255),
-        border_rgba=(255, 215, 64, 255),
+        border_rgba=None,
         font=font_big,
-        pad_x=38,
-        pad_y=18,
-        radius=22,
-        tilt_deg=-4.0,
+        pad_x=44,
+        pad_y=20,
+        radius=54,
+        tilt_deg=0.0,
     )
     _draw_badge(
         canvas,
         part_text,
-        center_xy=(W - 198, 132),
-        fill_rgba=(250, 204, 21, 250),
+        center_xy=(W - 185, 112),
+        fill_rgba=(245, 197, 24, 255),
         text_rgb=(17, 17, 17),
-        border_rgba=(255, 255, 255, 255),
+        border_rgba=None,
         font=font_big,
-        pad_x=44,
-        pad_y=18,
-        radius=22,
-        tilt_deg=4.0,
+        pad_x=48,
+        pad_y=20,
+        radius=54,
+        tilt_deg=0.0,
     )
 
     thumb_16x9 = out_dir / "thumb_1280x720.jpg"
@@ -157,32 +157,32 @@ def build_thumbnails(poster_path: Path, part_label: str, out_dir: Path) -> tuple
     # 2. Bản dọc từ poster gốc (chỉ thêm HOT nhỏ góc trên-trái và P1/P2 góc trên-phải)
     pw, ph = 900, int(round(900 * poster.height / poster.width))
     v_canvas = poster.resize((pw, ph), Image.Resampling.LANCZOS).convert("RGBA")
-    font_v = _pick_font(78)
+    font_v = _pick_font(68)
     _draw_badge(
         v_canvas,
         "HOT",
-        center_xy=(125, 84),
-        fill_rgba=(225, 24, 24, 245),
+        center_xy=(120, 78),
+        fill_rgba=(229, 9, 20, 255),
         text_rgb=(255, 255, 255),
-        border_rgba=(255, 215, 64, 255),
+        border_rgba=None,
         font=font_v,
-        pad_x=24,
+        pad_x=28,
         pad_y=12,
-        radius=16,
-        tilt_deg=-4.0,
+        radius=36,
+        tilt_deg=0.0,
     )
     _draw_badge(
         v_canvas,
         part_text,
-        center_xy=(pw - 115, 84),
-        fill_rgba=(250, 204, 21, 248),
+        center_xy=(pw - 115, 78),
+        fill_rgba=(245, 197, 24, 255),
         text_rgb=(17, 17, 17),
-        border_rgba=(255, 255, 255, 255),
+        border_rgba=None,
         font=font_v,
-        pad_x=26,
+        pad_x=30,
         pad_y=12,
-        radius=16,
-        tilt_deg=4.0,
+        radius=36,
+        tilt_deg=0.0,
     )
     thumb_vert = out_dir / "thumb_poster.jpg"
     v_canvas.convert("RGB").save(thumb_vert, format="JPEG", quality=92, optimize=True)
@@ -195,18 +195,30 @@ def format_description(
     chapters: list[tuple[str, str]],
     audio_note: str,
     hashtags: list[str],
+    ai_note: str = "",
 ) -> str:
-    """Tạo phần mô tả sạch, đúng chính sách YouTube, tách riêng từng ngôn ngữ."""
-    labels = {
-        "vi": ("Nội dung:", "Mốc thời gian:", "Âm thanh & Phụ đề:"),
-        "en": ("Synopsis:", "Chapters:", "Audio & Subtitles:"),
-        "ja": ("あらすじ：", "チャプター：", "音声・字幕："),
-        "ko": ("줄거리:", "챕터:", "오디오 및 자막:"),
+    """Tạo mô tả biên tập điện ảnh (Dòng 1: Thuyết minh & Phụ đề -> Hook -> Chapters -> Đa ngôn ngữ -> 3 hashtags)."""
+    first_lines = {
+        "vi": "🎙️ Thuyết minh: Tiếng Việt | 💬 Phụ đề hỗ trợ: Tiếng Việt, English, 日本語, 한국어, Español",
+        "en": "🎙️ Audio: Vietnamese | 💬 Subtitles: Vietnamese, English, Japanese, Korean, Spanish",
+        "ja": "🎙️ 音声：ベトナム語 | 💬 字幕対応：ベトナム語・英語・日本語・韓国語・スペイン語",
+        "ko": "🎙️ 음성: 베트남어 | 💬 자막 지원: 베트남어, 영어, 일본어, 한국어, 스페인어",
+        "es": "🎙️ Audio: Vietnamita | 💬 Subtítulos: Vietnamita, English, 日本語, 한국어, Español",
     }[lang]
-    parts: list[str] = [labels[0], *summary_lines, "", labels[1]]
+    labels = {
+        "vi": ("⏱️ Mốc phân cảnh:", "🎧 Phụ đề đa ngôn ngữ (Cài đặt ⚙️):"),
+        "en": ("⏱️ Chapters:", "🎧 Multi-Language Subtitles (Settings ⚙️):"),
+        "ja": ("⏱️ チャプター：", "🎧 多言語字幕（設定 ⚙️）："),
+        "ko": ("⏱️ 챕터:", "🎧 다국어 자막 (설정 ⚙️):"),
+        "es": ("⏱️ Capítulos:", "🎧 Subtítulos multilingües (Configuración ⚙️):"),
+    }[lang]
+    parts: list[str] = [first_lines, "", *summary_lines, "", labels[0]]
     for ts, chap in chapters:
         parts.append(f"{ts} {chap}")
-    parts.extend(["", f"{labels[2]} {audio_note}", "", " ".join(hashtags[:3])])
+    parts.extend(["", labels[1], audio_note])
+    if ai_note.strip():
+        parts.extend(["", ai_note.strip()])
+    parts.extend(["", " ".join(hashtags[:3])])
     return "\n".join(parts).strip() + "\n"
 
 
@@ -250,7 +262,7 @@ def main() -> int:
         raise SystemExit("Cần truyền --custom-thumb hoặc --poster")
 
     localizations: dict[str, dict[str, str]] = {}
-    for lang in ("vi", "en", "ja", "ko"):
+    for lang in [lg for lg in ("vi", "en", "ja", "ko", "es") if lg in cfg["languages"]]:
         lc = cfg["languages"][lang]
         desc = format_description(
             lang=lang,
@@ -258,6 +270,7 @@ def main() -> int:
             chapters=[(c["time"], c["title"]) for c in lc["chapters"]],
             audio_note=lc["audio_note"],
             hashtags=lc["hashtags"],
+            ai_note=lc.get("ai_note", ""),
         )
         localizations[lang] = {
             "title": lc["title"],
@@ -277,8 +290,8 @@ def main() -> int:
         "part": args.part,
         "defaultLanguage": cfg.get("defaultLanguage", "vi"),
         "defaultAudioLanguage": cfg.get("defaultAudioLanguage", "vi"),
-        "privacyStatus": cfg.get("privacyStatus", "private"),
-        "categoryId": cfg.get("categoryId", "24"),
+        "privacyStatus": cfg.get("privacyStatus", "unlisted"),
+        "categoryId": cfg.get("categoryId", "1"),
         "thumbnails": thumbs_meta,
         "snippet": {
             "title": localizations[cfg.get("defaultLanguage", "vi")]["title"],
