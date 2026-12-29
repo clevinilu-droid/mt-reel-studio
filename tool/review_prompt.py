@@ -1,4 +1,4 @@
-"""Sinh prompt chuẩn điều phối trọn bộ 4 chặng Review Phim AI (Kênh 1 — MT Review), hỗ trợ cả đơn lẻ và cuốn chiếu đa phần."""
+"""Sinh prompt chuẩn điều phối trọn bộ 4 chặng Review & Phê Bình Phim (Kênh 1 — MT Review, chuẩn YPP & Anti-CID v3.2), hỗ trợ cả đơn lẻ và cuốn chiếu đa phần."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -171,6 +171,8 @@ def build_review_prompt(
 {continuity_block}
   (Nếu `projects/{series_name}/SERIES_BRIEF.md` có quy định riêng về tỷ lệ, văn phong, Siêu Hook 30s, câu dẫn chuyển phần hoặc kết mở đón phần tiếp theo thì TUÂN THỦ 100%.)
 - Văn phong `mình – anh em` hài hước, cà khịa mặn đời thực; rải `3–4` lần `"mấy ní"`, `1–2` lần `"các con vợ"` (CHỈ đặt sau giây `40` ở video đầu, `30s` đầu giữ sạch 100% cho quảng cáo), kèm câu cửa miệng dấu ấn cá nhân.
+- **Tam Giác Vàng YouTube Search (`20 giây đầu` = `seg #1..#4`):** Bắt buộc lời thoại trong `20s` đầu đọc vang tự nhiên **cụm từ khóa tìm kiếm chính / tên gợi nhớ của bộ phim** để AI ASR YouTube đóng dấu chủ đề.
+- **Khung Phê Bình vượt kiểm duyệt YPP `Sử dụng lại nội dung` (`60s đầu` – `40% Bình luận` – `60s cuối`):** Ngay sau Hook `15–20s` đầu (ở `P1` hoặc tập độc lập), phải có `2–3` câu đặt góc nhìn phân tích/phê bình sâu sắc hoặc hài hước đời thực của `MT Review` (không chỉ tóm tắt tình tiết khô); giữ xuyên suốt tỷ lệ `60% kể chọn lọc / 40% bình luận phản biện`; `60s` cuối tổng kết đánh giá điểm đắt giá hoặc phi lý của phần phim rồi đặt câu hỏi tranh luận. *(Validator tự cho phép duy nhất `1` cú nhảy từ Cold Open Hook quay về đầu phim trong `10` câu đầu.)*
 - Thương hiệu đọc là **`MT Review`** (`render_review_video.py` tự chuyển thành `"Em Ti Rì viu"` khi tổng hợp giọng, giữ nguyên chữ đẹp `MT Review` trong `.vi.srt`).
 - **Luật viết câu tự nhiên, liền hơi cho TTS:** Mỗi segment `<= 27` từ / `<= 135` ký tự (nên giữ nhịp `10–22` từ xen kẽ câu phản ứng ngắn & câu kể), **BẮT BUỘC đặt dấu phẩy `,` đúng ranh giới mệnh đề** cho mọi câu từ `15` từ trở lên (mỗi vế giữa các dấu phẩy dài `5–12` từ; cấm tuyệt đối viết câu `>= 18` từ không có dấu phẩy khiến TTS tự ngắt ngang giữa cụm từ), cấm dấu `; : —` giữa câu (cho phép tối đa `1` dấu ngắt câu ngắn `. ! ?` khi tách 1 câu cảm thán + 1 câu kể trong cùng segment; các số như 2.000 viết thành chữ). Đặt `pause_after_s` linh hoạt: `0.12–0.18s` cho mạch kể liền hơi (tự động ghép cụm 2 câu đọc liền mạch), `0.26–0.38s` khi chuyển cảnh/đổi ý.
 - **Luật Hồi vs Phần:** CẤM TUYỆT ĐỐI viết các cụm *"Hồi 1, Hồi 2..."* hay *"Chương 1..."* vào lời đọc `text_vi`; trường `"chapter"` trong JSON chỉ làm nhãn ẩn chia mốc phân cảnh YouTube & gom nhạc. Khi chuyển giữa các phần (`P1 -> P2 -> ...`) thì BẮT BUỘC có câu dẫn chuyển phần mượt mà.
@@ -210,7 +212,7 @@ Hãy tự động chạy **CUỐN CHIẾU 4 LÀN SONG SONG** cho nhiều phần 
 - **Giọng đọc:** {f'Voice Clone `{clone_ref_wav}`' if clone_ref_wav.strip() else f'Preset `{vi_voice}` (VieNeu-TTS v3 Turbo 1.00x)'}
 - **Điểm bắt đầu:** {start_block}{stop_banner}
 - **Sau khi xong:** {shutdown_block}
-- **Khóa cứng `[BLOCKED-UPLOAD-ONLY]`:** Tuyệt đối KHÔNG gọi API để upload video; chỉ xuất thành phẩm + SEO lên local & Drive.
+- **Khóa cứng `[BLOCKED-STUDIO-ONLY]` (`100% Human Studio Workflow`):** Tuyệt đối KHÔNG gọi bất kỳ API ghi nào lên YouTube (`videos.insert`, `videos.update`, `captions.insert`, `playlistItems.insert`, `thumbnails.set`). Chỉ đóng gói video + SEO + `MANUAL_STUDIO_UPLOAD.txt` trên local & Drive để chủ kênh tự tải lên trình duyệt YouTube Studio (`Private` → `Schedule`).
 
 {survey_step0_block}
 
@@ -258,14 +260,17 @@ QUY TRÌNH CUỐN CHIẾU 4 LÀN SONG SONG (`[STAGE:R1]` → `[STAGE:R2]` → `[
 5. **`[STAGE:R4]` — Xác nhận đủ từng phần lẻ đạt QC, Ghép Full Lossless (bước sau cùng) & Tạo SEO:**
    - Kiểm tra chắc chắn TOÀN BỘ `{len(parts_list)}` file lẻ `projects/{series_name}/REVIEW_<P>/{base_slug}_<P>_Review.mp4` (`{parts_space}`) đều đã tồn tại trên local/Drive và đạt QC (hoặc từng đợt theo quy định của `SERIES_BRIEF.md`).
    - Khi đủ phần của đợt (hoặc toàn bộ `{len(parts_list)}` phần) đã hoàn tất & đạt QC:
-     - Nếu `SERIES_BRIEF.md` quy định tách gộp theo nhiều đợt (ví dụ `REVIEW_FULL_P5_P6_P7_P8` và `REVIEW_FULL_P9_P10_P11_P12`) thì chạy `scripts/merge_parts.py --review` + tạo `youtube_review_vi.txt` riêng theo chuẩn SEO sạch (`0` icon/emoji, `Review Phim` / `#ReviewPhim` không dùng `AI`) cho từng đợt đúng như `SERIES_BRIEF.md` (kèm dọn `.mp4` Đợt A sau khi khớp Drive nếu cần); nếu không tách đợt thì thực hiện: {merge_step} *(Lưu ý chống chặn chùm với phim `>= 6` phần của nhà phát hành mới: ưu tiên chia **`3–4` phần/video (`1h45–2h45`)** hoặc test `Unlisted` quét sạch bản quyền từng đợt trước khi gộp mega-video `5+` tiếng.)*
-     - **Bắt buộc khảo sát Hot Search & Từ khóa riêng trước khi viết SEO (`seo_survey.json`):** Chạy `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py survey --queries "<3-6 cụm tên phim Việt/Hán + vũ khí/tình tiết cốt lõi + ngách>" --out "{out_dir_rel if merge_all else f'projects/{series_name}'}/seo_survey.json"` để quét YouTube Autocomplete VN + Top đối thủ nổ view/ngày + toàn bộ tiêu đề cũ trên kênh. Dựa vào đó đặt **Tiêu đề riêng không trùng video trước / không chép nguyên tiêu đề top 1 đối thủ** và **bộ Tags riêng bám sát từ khóa thật của phim**, rồi mới xuất `{out_dir_rel if merge_all else f'projects/{series_name}'}/youtube_review_vi.txt` (mô tả súc tích **TUYỆT ĐỐI không dùng icon/emoji**, bỏ chữ `AI` khỏi `Review Phim AI` — chỉ dùng `Review Phim` / `#ReviewPhim`, kèm đủ mốc thời gian từng phần từ `chapters.txt` nếu đã gộp, thêm credit Kevin MacLeod CC BY 4.0 nếu có dùng `Morning`/`Heartbreaking`). **Thumbnail do chủ kênh tự làm & tải lên** (tuyệt đối không tự tạo hay ghi đè thumbnail; khi chủ kênh yêu cầu điền qua API sau khi tự upload video, chỉ dùng `scripts/youtube_apply_review_meta.py apply --video-id <ID> --seo-file "<file>"` để bảo toàn `publishAt` và Thumbnail).
-     - Đồng bộ `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, `youtube_review_vi.txt` lên `gdrive:MT-Video/projects/{series_name}/`.
+     - Nếu `SERIES_BRIEF.md` quy định tách gộp theo nhiều đợt (ví dụ `REVIEW_FULL_P5_P6_P7_P8` và `REVIEW_FULL_P9_P10_P11_P12`) thì chạy `scripts/merge_parts.py --review` + tạo `youtube_review_vi.txt` riêng theo chuẩn SEO người thật (`0` icon/emoji, `0` dấu `—`, `0` bullet `•`, `0` `#Hashtags` rác, `0` chữ `AI`/`Phim AI`/`Thuyết minh`/`MT Reel`) cho từng đợt đúng như `SERIES_BRIEF.md` (kèm dọn `.mp4` Đợt A sau khi khớp Drive nếu cần); nếu không tách đợt thì thực hiện: {merge_step} *(Lưu ý chống chặn chùm với phim `>= 6` phần của nhà phát hành mới: ưu tiên chia **`3–4` phần/video (`1h45–2h45`)** hoặc test `Private/Unlisted` quét sạch bản quyền từng đợt trước khi gộp mega-video `5+` tiếng.)*
+     - **Bắt buộc khảo sát Hot Search & đóng gói tay `100% Human Studio Workflow` (`seo_survey.json` + `MANUAL_STUDIO_UPLOAD.txt`):**
+       1. Chạy `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py survey --queries "<3-6 cụm tên phim Việt/Hán + vũ khí/tình tiết cốt lõi + ngách>" --out "{out_dir_rel if merge_all else f'projects/{series_name}'}/seo_survey.json"` để quét YouTube Autocomplete VN + Top đối thủ + toàn bộ tiêu đề cũ trên kênh.
+       2. Viết `{out_dir_rel if merge_all else f'projects/{series_name}'}/youtube_review_vi.txt` theo chuẩn **Mô tả người thật 2–3 câu gài kèo** (`2 dòng đầu` chứa tự nhiên cụm từ khóa Search, bỏ ngỏ kèo tranh luận **không lộ kết cục cuối**, **CẤM** dấu `—`, bullet `•`, icon/emoji, chữ `AI`/`Phim AI`/`Thuyết minh`/`MT Reel`, **CẤM** chùm `#Hashtags` rác; mốc chương ngắn gọn không lộ kết; ghi credit Kevin MacLeod CC BY 4.0 nếu có dùng `Morning`/`Heartbreaking`; thêm mục `PINNED COMMENT:` gài kèo ở cuối file).
+       3. Chạy bắt buộc `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py package --seo-file "{out_dir_rel if merge_all else f'projects/{series_name}'}/youtube_review_vi.txt"` để kiểm định cứng (`rc=0`) và xuất **`MANUAL_STUDIO_UPLOAD.txt`** cho chủ kênh tự tải lên trình duyệt YouTube Studio ở chế độ **`Riêng tư (Private)`**, bật `Test & Compare` tối đa 3 Thumbnail, gắn `.vi.srt`, Playlist, End Screen và `Schedule` `11:00` hoặc `18:00` giờ VN (giãn cách `>= 24h`). Tuyệt đối **KHÔNG** gọi API ghi (`videos.update` / `captions.insert` / `playlistItems.insert` / `thumbnails.set`).
+     - Đồng bộ `SERIES_BRIEF.md`, `HO_SO_NHAN_VAT.md`, `character_glossary.json`, `youtube_review_vi.txt`, `MANUAL_STUDIO_UPLOAD.txt` lên `gdrive:MT-Video/projects/{series_name}/`.
      - Chạy kiểm tra cuối cùng bắt buộc `vast_guard.list_instances() == []` (trừ khi user yêu cầu giữ GPU).
    - In `[STAGE:DONE]` và tóm tắt đường dẫn từng phần lẻ + file gộp Full (nếu bật gộp).{stop_tail_rule}
 """.strip()
 
-    return f"""Bạn là Tổng đạo diễn & sản xuất video **Review Phim AI cho kênh MT Review (UC5MJ--587cNVpTbcAf0ykLw)** tại `D:\\MT-Box\\MT-Video`.
+    return f"""Bạn là Tổng đạo diễn & sản xuất video **Review & Phê Bình Phim (MT Review — Chuẩn YPP & Anti-CID v3.2, kênh `UC5MJ--587cNVpTbcAf0ykLw`)** tại `D:\\MT-Box\\MT-Video`.
 Hãy tự động thực hiện trọn quy trình Review (KHÔNG hỏi lại người dùng) cho dự án:
 - **Dự án (`series`):** `{series_name}`
 - **Phần (`parts`):** `{parts_clean}`
@@ -276,7 +281,7 @@ Hãy tự động thực hiện trọn quy trình Review (KHÔNG hỏi lại ng�
 - **Giọng đọc:** {f'Voice Clone `{clone_ref_wav}`' if clone_ref_wav.strip() else f'Preset `{vi_voice}` (VieNeu-TTS v3 Turbo 1.00x)'}
 - **Điểm bắt đầu:** {start_block}{stop_banner}
 - **Sau khi xong:** {shutdown_block}
-- **Khóa cứng `[BLOCKED-UPLOAD-ONLY]`:** Tuyệt đối KHÔNG gọi API để upload video; chỉ xuất video/SEO lên local + Drive để người dùng tự đăng trên YouTube Studio.
+- **Khóa cứng `[BLOCKED-STUDIO-ONLY]` (`100% Human Studio Workflow`):** Tuyệt đối KHÔNG gọi bất kỳ API ghi nào lên YouTube (`videos.insert`, `videos.update`, `captions.insert`, `playlistItems.insert`, `thumbnails.set`); chỉ xuất video + `MANUAL_STUDIO_UPLOAD.txt` lên local + Drive để chủ kênh tự đăng tay trên YouTube Studio (`Private` → `Schedule`).
 
 QUY TẮC BẮT BUỘC KHI CHẠY:
 {stop_bullet + chr(10) if stop_bullet else ""}- Luôn in rõ mốc `[STAGE:R1]`, `[STAGE:R2]`, `[STAGE:R3]`, `[STAGE:R4]`, `[STAGE:DONE]` để giao diện web theo dõi chính xác.
@@ -311,8 +316,11 @@ CHI TIẾT 4 CHẶNG:
 
 4. **`[STAGE:R4]` — Nghiệm thu QC, Viết SEO & Dual-Sync Drive:**
    - Kiểm tra `{out_dir_rel}/{out_mp4_name}`: `ffprobe` (`1920x1080, SAR=1:1, DAR=16:9, AV_DIFF <= 0.05s`), `silencedetect (-35dB, d=4.5)` = `NONE`, trích `3` khung PNG kiểm tra hình ảnh & vị trí watermark.
-   - **Bắt buộc khảo sát Hot Search & Từ khóa riêng trước khi viết SEO (`seo_survey.json`):** Chạy `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py survey --queries "<3-6 cụm tên phim Việt/Hán + vũ khí/tình tiết cốt lõi + ngách>" --out "{out_dir_rel}/seo_survey.json"` để quét YouTube Autocomplete VN + Top đối thủ nổ view/ngày + toàn bộ tiêu đề cũ trên kênh. Dựa vào đó đặt **Tiêu đề riêng không trùng video trước / không chép nguyên tiêu đề top 1 đối thủ** và **bộ Tags riêng bám sát từ khóa thật của phim**, xuất `{out_dir_rel}/youtube_review_vi.txt` (tiêu đề chuẩn `MT Review`, mô tả súc tích **TUYỆT ĐỐI không dùng icon/emoji**, bỏ chữ `AI` khỏi `Review Phim AI` — chỉ dùng `Review Phim` / `#ReviewPhim`, chia mốc phân cảnh khớp 100% `.vi.srt`; ghi credit Kevin MacLeod CC BY 4.0 nếu video dùng `Morning` hoặc `Heartbreaking`). **Thumbnail do chủ kênh tự làm & tải lên** (không tự tạo hay ghi đè thumbnail; nếu chủ kênh yêu cầu điền qua API sau khi tự upload, bắt buộc dùng `scripts/youtube_apply_review_meta.py apply --video-id <ID> --seo-file "{out_dir_rel}/youtube_review_vi.txt"` để bảo toàn `publishAt` và Thumbnail).
-   - Đồng bộ toàn bộ `review_script.json`, `youtube_review_vi.txt`, `review_report.json` lên `gdrive:MT-Video/{out_dir_rel}/`.
+   - **Bắt buộc khảo sát Hot Search & đóng gói tay `100% Human Studio Workflow` (`seo_survey.json` + `MANUAL_STUDIO_UPLOAD.txt`):**
+     1. Chạy `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py survey --queries "<3-6 cụm tên phim Việt/Hán + vũ khí/tình tiết cốt lõi + ngách>" --out "{out_dir_rel}/seo_survey.json"` để quét YouTube Autocomplete VN + Top đối thủ + toàn bộ tiêu đề cũ trên kênh.
+     2. Viết `{out_dir_rel}/youtube_review_vi.txt` theo chuẩn **Mô tả người thật 2–3 câu gài kèo** (`2 dòng đầu` chứa tự nhiên cụm từ khóa Search, bỏ ngỏ kèo tranh luận **không lộ kết cục cuối**, **CẤM** dấu `—`, bullet `•`, icon/emoji, chữ `AI`/`Phim AI`/`Thuyết minh`/`MT Reel`, **CẤM** chùm `#Hashtags` rác; mốc chương ngắn gọn không lộ kết; ghi credit Kevin MacLeod CC BY 4.0 nếu dùng `Morning`/`Heartbreaking`; thêm mục `PINNED COMMENT:` gài kèo ở cuối file).
+     3. Chạy bắt buộc `.venv\\Scripts\\python.exe scripts\\youtube_apply_review_meta.py package --seo-file "{out_dir_rel}/youtube_review_vi.txt"` để kiểm định cứng (`rc=0`) và xuất **`MANUAL_STUDIO_UPLOAD.txt`** cho chủ kênh tự tải lên trình duyệt YouTube Studio ở chế độ **`Riêng tư (Private)`**, bật `Test & Compare` tối đa 3 Thumbnail, gắn `.vi.srt`, Playlist, End Screen và `Schedule` `11:00` hoặc `18:00` giờ VN (giãn cách `>= 24h`). Tuyệt đối **KHÔNG** gọi API ghi (`videos.update` / `captions.insert` / `playlistItems.insert` / `thumbnails.set`).
+   - Đồng bộ toàn bộ `review_script.json`, `youtube_review_vi.txt`, `MANUAL_STUDIO_UPLOAD.txt`, `review_report.json` lên `gdrive:MT-Video/{out_dir_rel}/`.
    - Kiểm tra `vast_guard.list_instances()` = `[]` (trừ khi người dùng bật `--keep-gpu`).
    - In `[STAGE:DONE]` và tóm tắt ngắn gọn đường dẫn thành phẩm.
 """.strip()

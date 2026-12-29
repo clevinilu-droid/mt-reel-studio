@@ -184,7 +184,7 @@ def build_pipeline_prompt(
         else "KHÔNG tự tắt máy tính sau khi xong."
     )
 
-    return f"""Bạn là Tổng chỉ huy sản xuất video cho **Kênh 1 — MT Reel (UC5MJ--587cNVpTbcAf0ykLw)** tại `D:\\MT-Box\\MT-Video`.
+    return f"""Bạn là Tổng chỉ huy sản xuất video tại `D:\\MT-Box\\MT-Video` (lưu ý: từ `29/12/2026`, **Kênh 1 `MT-Review` chỉ sản xuất qua pipeline Review & Phê Bình Phim `tool/review_prompt.py`** để chống lỗi YPP `Sử dụng lại nội dung` — tuyệt đối không đăng bản thuyết minh 1:1 lên Kênh 1).
 Hãy đọc nhanh `QUY_TRINH_CHUAN.md` và `vast_gpu_notes.md`, sau đó **tự động điều phối chạy trọn bộ từ đầu đến cuối (KHÔNG hỏi lại người dùng)** cho nguồn:
 - **Thư mục tập gốc:** `{source_folder}`
 - **Tên dự án (`series`):** `{series_name}`
@@ -198,7 +198,7 @@ YÊU CẦU TÙY CHỌN CỦA PHIÊN NÀY:
 2. **Logo góc:** {delogo_block}
 3. **Shorts/TikTok:** {shorts_block}
 4. **Sau khi xong:** {shutdown_block}
-5. **Khóa cứng `[BLOCKED-UPLOAD-ONLY]`:** Tuyệt đối KHÔNG gọi API để **upload video**; được phép dùng YouTube API để chỉnh sửa metadata (tiêu đề, mô tả, tags, danh mục, phụ đề, thumbnail) khi người dùng yêu cầu.
+5. **Khóa cứng `[BLOCKED-STUDIO-ONLY]` (`100% Human Studio Workflow`):** Tuyệt đối KHÔNG gọi bất kỳ API ghi nào lên YouTube (`videos.insert`, `videos.update`, `captions.insert`, `playlistItems.insert`, `thumbnails.set`). Mọi đóng gói video + SEO chỉ lưu local & Drive để chủ kênh tự thao tác tay trên trình duyệt YouTube Studio (`Private` → `Schedule`).
 
 QUY TẮC BẮT BUỘC KHI CHẠY & TỰ CỨU LỖI:
 - Luôn in rõ mốc `[STAGE:C0]`, `[STAGE:C1]`, `[STAGE:C2]`, `[STAGE:C3]`, `[STAGE:C4]`, `[STAGE:DONE]` khi chuyển chặng để UI cập nhật tiến độ.

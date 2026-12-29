@@ -1,4 +1,4 @@
-"""Cấu hình tập trung cho quy trình Review Phim AI (MT Review) trong MT-Reel Auto Tool."""
+"""Cấu hình tập trung cho quy trình Review & Phê Bình Phim (MT Review — Chuẩn YPP & Anti-CID v3.2) trong MT-Reel Auto Tool."""
 from __future__ import annotations
 
 from pathlib import Path
@@ -138,7 +138,7 @@ SHARED_SCRIPTS: list[dict[str, str]] = [
     },
     {
         "path": "scripts/sync_youtube_seo_all.py",
-        "role": "Đồng bộ metadata YouTube qua API sau khi up tay ([BLOCKED-UPLOAD-ONLY])",
+        "role": "Kiểm tra SEO & trùng lặp tiêu đề chỉ-đọc (--dry-run; cấm ghi API hàng loạt)",
         "stage": "R4 / C4",
     },
 ]
@@ -146,8 +146,13 @@ SHARED_SCRIPTS: list[dict[str, str]] = [
 REVIEW_SCRIPTS: list[dict[str, str]] = [
     {
         "path": "scripts/render_review_video.py",
-        "role": "Lõi dựng 16:9 v3 (Cách 2 648x1080, giữ chữ Trung, chuẩn hóa phát âm TTS & 0.000s drift)",
+        "role": "Lõi dựng 16:9 v3.2 (Anti-CID <=2.10s + Dynamic Ken Burns, giữ chữ Trung, chuẩn hóa phát âm TTS & Cold Open Hook)",
         "stage": "R2, R3",
+    },
+    {
+        "path": "scripts/youtube_apply_review_meta.py",
+        "role": "survey Hot Search & package kiểm định YPP/Studio 2026 xuất MANUAL_STUDIO_UPLOAD.txt (0% API ghi, [BLOCKED-STUDIO-ONLY])",
+        "stage": "R4",
     },
     {
         "path": "scripts/run_review_gpu.py",

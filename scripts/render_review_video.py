@@ -2871,9 +2871,18 @@ def validate_script_json(
             f"Shots rải đều cơ học (cần bám sát mốc thoại thực tế trong zh_hardsub_raw.srt): {linear_step_windows[:6]}"
         )
 
-    # Cổng chống lệch mốc phim & nhảy cảnh bất thường (bài học triệt để từ K1_021)
+    # Cổng chống lệch mốc phim & nhảy cảnh bất thường (cho phép duy nhất 1 bước Cold Open Hook quay về đầu phim trong 10 câu đầu)
+    main_story_idx = 0
+    if len(t0_pairs) >= 15:
+        for i in range(1, min(11, len(t0_pairs))):
+            if (t0_pairs[i - 1][1] - t0_pairs[i][1]) > 45.0 and t0_pairs[i][1] <= 240.0:
+                main_story_idx = i
+                break
+
     backtrack_jumps: list[str] = []
     for i in range(1, len(t0_pairs)):
+        if main_story_idx > 0 and i == main_story_idx:
+            continue
         diff = t0_pairs[i][1] - t0_pairs[i - 1][1]
         if diff < -45.0:
             backtrack_jumps.append(f"#{t0_pairs[i-1][0]}({t0_pairs[i-1][1]:.1f}s)->#{t0_pairs[i][0]}({t0_pairs[i][1]:.1f}s)")
@@ -2889,7 +2898,7 @@ def validate_script_json(
     if ivs_srt:
         srt_end = float(ivs_srt[-1][1])
         if (not is_partial_test) and len(segs) >= 50 and srt_end >= 600.0:
-            first_t0 = t0_pairs[0][1]
+            first_t0 = t0_pairs[main_story_idx][1]
             last_t1 = max(float(b) for _a, b in segs[-1]["shots"])
             if first_t0 > max(240.0, 0.06 * srt_end) and not eff_allow_legacy_shots:
                 raise AssertionError(
@@ -2899,7 +2908,7 @@ def validate_script_json(
                 raise AssertionError(
                     f"Kịch bản hụt đuôi phim (timeline_end_shortfall): shot cuối={last_t1:.1f}s < 88% srt_end={srt_end:.1f}s"
                 )
-            for i in range(1, len(t0_pairs)):
+            for i in range(max(1, main_story_idx + 1), len(t0_pairs)):
                 gap = t0_pairs[i][1] - t0_pairs[i - 1][1]
                 if gap > 420.0:
                     a_g, b_g = t0_pairs[i - 1][1] + 10.0, t0_pairs[i][1] - 10.0
